@@ -6,6 +6,9 @@ MINUTES_PER_DAY = 24 * 60
 DAY_PER_WEEK = 7
 DIMENSION_NUM_3 = 3
 MAX_SPEED_CHECK = 120
+BATCH_SIZE = 64
+SEED_NUM = 42
+STEP_MINUTES = 5
 
 logger = get_logger(__name__)
 
@@ -245,7 +248,7 @@ class TrafficZScoreNormalizer:
 
 class TrafficTimeFeatureBuilder:
 
-    def __init__(self, stepMinutes = 5, enabled = True):
+    def __init__(self, stepMinutes = STEP_MINUTES, enabled = True):
         if not isinstance(stepMinutes, int) or stepMinutes <= 0:
             raise ValueError('stepMinutes must be a positive integer')
         self.stepMinutes = stepMinutes
@@ -254,22 +257,36 @@ class TrafficTimeFeatureBuilder:
     def build(self, data: TrafficData) -> TrafficData:
         features = {}
         if self.enabled:
+
+            # Compute time features for each sample and history step
             history = data.x.shape[1]
+
+            # create an array of offsets for each history step
+            # The size of the offsets array is equal to the number of history steps
             steps = np.arange(1 - history, 1)
             offsets = steps * np.timedelta64(self.stepMinutes, 'm')
+
             times = data.timestamps[:, None] + offsets[None, :]
+
             minute = times.astype('datetime64[m]').astype(np.int64) % MINUTES_PER_DAY
+            
             day = times.astype('datetime64[D]').astype(np.int64)
 
             weekday = (day + 3) % DAY_PER_WEEK
+
             angle = 2 * np.pi * minute / MINUTES_PER_DAY
+            
+            # Compute sine and cosine of the angle to represent time of day
             timeSin = np.sin(angle)
             timeCos = np.cos(angle)
+
             isWeekend = weekday >= 5
-            features['time'] = np.stack(
-                [timeSin, timeCos, isWeekend], axis=2
-            ).astype(np.float32)
+
+            # Stack the time features along the last axis to create a 3D array of shape [samples, history, features]
+            features['time'] = np.stack([timeSin, timeCos, isWeekend], axis = 2).astype(np.float32)
+        
         data.features = features
+
         return data
 
 
@@ -371,7 +388,7 @@ class TrafficWindowDataset:
             self.sampleRows[split] = rows
             self.sensorRows[split] = sensors
 
-    def getBatchCount(self, split, batchSize=64):
+    def getBatchCount(self, split, batchSize = BATCH_SIZE):
         if not isinstance(batchSize, int) or batchSize <= 0:
             raise ValueError('batchSize must be a positive integer')
         if split not in self.splits:
@@ -379,7 +396,7 @@ class TrafficWindowDataset:
         pairCount = len(self.sampleRows[split])
         return (pairCount + batchSize - 1) // batchSize
 
-    def shuffleTraining(self, seed=42):
+    def shuffleTraining(self, seed = SEED_NUM):
         if 'train' not in self.splits:
             raise RuntimeError('Call prepare() first')
         order = np.arange(len(self.sampleRows['train']))
@@ -388,7 +405,7 @@ class TrafficWindowDataset:
         self.sampleRows['train'] = self.sampleRows['train'][order]
         self.sensorRows['train'] = self.sensorRows['train'][order]
 
-    def getBatch(self, split, batchIndex, batchSize=64):
+    def getBatch(self, split, batchIndex, batchSize = BATCH_SIZE):
         count = self.getBatchCount(split, batchSize)
         if not isinstance(batchIndex, int) or batchIndex < 0 or batchIndex >= count:
             raise IndexError('batchIndex is out of range')

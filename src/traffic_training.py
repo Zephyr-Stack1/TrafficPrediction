@@ -1,0 +1,672 @@
+import json
+import os
+import random
+from pathlib import Path
+
+os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional
+
+from log_config import get_logger
+from training_config import LSTMConfig, TransformerConfig
+
+
+logger = get_logger(__name__)
+
+
+class ProcessedTrafficData:
+
+    def __init__(self, filePath, requireTargets = True):
+        with np.load(filePath, allow_pickle = False) as raw:
+            self.normalizedX = raw['normalizedX'].astype(np.float32)
+            self.normalizedY = None
+            if 'normalizedY' in raw.files:
+                self.normalizedY = raw['normalizedY'].astype(np.float32)
+            self.validMask = raw['valid_mask']
+            self.timestamps = raw['timestamps']
+            self.sensorIds = raw['sensor_ids']
+            self.sampleId = raw['sample_id']
+            self.features = {}
+            if 'feature_time' in raw.files:
+                self.features['time'] = raw['feature_time'].astype(np.float32)
+
+        x = self.normalizedX
+        y = self.normalizedY
+        if x.ndim != 3 or min(x.shape) <= 0:
+            raise ValueError('normalizedX must have shape [samples, history, sensors]')
+        sampleCount = x.shape[0]
+        sensorCount = x.shape[2]
+        if self.validMask.shape != (sampleCount, sensorCount):
+            raise ValueError('valid_mask has the wrong shape')
+        if self.validMask.dtype != np.bool_:
+            raise ValueError('valid_mask must contain boolean values')
+        if self.sensorIds.shape != (sensorCount,):
+            raise ValueError('sensor_ids has the wrong shape')
+        if self.sampleId.shape != (sampleCount,) or self.timestamps.shape != (sampleCount,):
+            raise ValueError('Sample metadata has the wrong shape')
+        validX = np.isfinite(x).all(axis = 1)
+        if not validX[self.validMask].all():
+            raise ValueError('Valid inputs contain NaN or infinity')
+        if requireTargets and y is None:
+            raise ValueError('Training and validation require normalizedY')
+        if y is not None:
+            if y.ndim != 3 or y.shape[0] != sampleCount:
+                raise ValueError('normalizedY has the wrong sample dimension')
+            if y.shape[1] <= 0 or y.shape[2] != sensorCount:
+                raise ValueError('normalizedY has the wrong horizon or sensor dimension')
+            validY = np.isfinite(y).all(axis = 1)
+            if not validY[self.validMask].all():
+                raise ValueError('Valid targets contain NaN or infinity')
+        if 'time' in self.features:
+            time = self.features['time']
+            if time.ndim != 3 or time.shape[:2] != x.shape[:2]:
+                raise ValueError('feature_time has the wrong shape')
+            if time.shape[2] <= 0 or not np.isfinite(time).all():
+                raise ValueError('feature_time must contain finite features')
+
+
+class TrafficLSTM(nn.Module):
+
+    def __init__(self, config, inputSize, history, horizon):
+        super().__init__()
+        self.inputSize = inputSize
+        self.history = history
+        self.horizon = horizon
+        self.lstm = nn.LSTM(
+            input_size = inputSize,
+            hidden_size = config.hiddenSize,
+            num_layers = config.numLayers,
+            batch_first = True,
+        )
+        self.batchNorm = None
+        if config.useBatchNorm:
+            self.batchNorm = nn.BatchNorm1d(config.hiddenSize)
+        self.dropout = nn.Dropout(config.dropout)
+        self.output = nn.Linear(config.hiddenSize, horizon)
+        self.initializeWeights(config.initialization)
+
+    def initializeWeights(self, method):
+        if method == 'default':
+            return
+        for name, parameter in self.lstm.named_parameters():
+            if 'weight_ih' in name:
+                for gate in parameter.chunk(4, dim = 0):
+                    nn.init.xavier_uniform_(gate)
+            elif 'weight_hh' in name:
+                for gate in parameter.chunk(4, dim = 0):
+                    nn.init.orthogonal_(gate)
+            else:
+                nn.init.zeros_(parameter)
+                if 'bias_ih' in name:
+                    size = parameter.shape[0] // 4
+                    nn.init.ones_(parameter[size:2 * size])
+        nn.init.xavier_uniform_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    def forward(self, x):
+        sequence, state = self.lstm(x)
+        hidden = sequence[:, -1, :]
+        hidden = self.normalizeHidden(hidden)
+        hidden = self.dropout(hidden)
+        prediction = self.output(hidden)
+        return prediction.unsqueeze(2)
+
+    def normalizeHidden(self, hidden):
+        batchNorm = self.batchNorm
+        training = self.training
+        if batchNorm is None:
+            return hidden
+        if training and hidden.shape[0] == 1:
+            return functional.batch_norm(
+                hidden,
+                batchNorm.running_mean,
+                batchNorm.running_var,
+                batchNorm.weight,
+                batchNorm.bias,
+                training = False,
+                eps = batchNorm.eps,
+            )
+        return batchNorm(hidden)
+
+
+class TrafficTransformer(nn.Module):
+
+    def __init__(self, config, inputSize, history, horizon):
+        super().__init__()
+        self.inputSize = inputSize
+        self.history = history
+        self.horizon = horizon
+        self.inputProjection = nn.Linear(inputSize, config.modelSize)
+        self.positionEmbedding = nn.Embedding(history, config.modelSize)
+        self.layers = nn.ModuleList()
+        for index in range(config.numLayers):
+            layer = nn.TransformerEncoderLayer(
+                d_model = config.modelSize,
+                nhead = config.numHeads,
+                dim_feedforward = config.feedforwardSize,
+                dropout = config.dropout,
+                batch_first = True,
+            )
+            self.layers.append(layer)
+        self.batchNorm = None
+        if config.useBatchNorm:
+            self.batchNorm = nn.BatchNorm1d(config.modelSize)
+        self.dropout = nn.Dropout(config.dropout)
+        self.output = nn.Linear(config.modelSize, horizon)
+        self.initializeWeights(config.initialization)
+
+    def initializeWeights(self, method):
+        if method == 'default':
+            return
+        for name, parameter in self.named_parameters():
+            if parameter.ndim > 1:
+                nn.init.xavier_uniform_(parameter)
+            elif 'bias' in name:
+                nn.init.zeros_(parameter)
+
+    def forward(self, x):
+        positions = torch.arange(x.shape[1], device = x.device)
+        sequence = self.inputProjection(x)
+        sequence = sequence + self.positionEmbedding(positions).unsqueeze(0)
+        for layer in self.layers:
+            sequence = layer(sequence)
+        hidden = sequence[:, -1, :]
+        hidden = self.normalizeHidden(hidden)
+        hidden = self.dropout(hidden)
+        prediction = self.output(hidden)
+        return prediction.unsqueeze(2)
+
+    def normalizeHidden(self, hidden):
+        batchNorm = self.batchNorm
+        training = self.training
+        if batchNorm is None:
+            return hidden
+        if training and hidden.shape[0] == 1:
+            return functional.batch_norm(
+                hidden,
+                batchNorm.running_mean,
+                batchNorm.running_var,
+                batchNorm.weight,
+                batchNorm.bias,
+                training = False,
+                eps = batchNorm.eps,
+            )
+        return batchNorm(hidden)
+
+
+class Trainer:
+
+    def __init__(self, config = None, projectDir = None):
+        self.config = config
+        if projectDir is None:
+            projectDir = Path(__file__).resolve().parent.parent
+        self.projectDir = Path(projectDir)
+        self.model = None
+        self.dataset = None
+        self.mean = None
+        self.std = None
+        self.sensorIds = None
+        self.device = torch.device('cpu')
+        self.optimizer = None
+
+    def prepareModel(self):
+        device = self.config.device
+        if device == 'auto':
+            device = 'cpu'
+            if torch.cuda.is_available():
+                device = 'cuda'
+        self.device = torch.device(device)
+        self.model = self.createModel(self.inputSize, self.history, self.horizon)
+        self.model.to(self.device)
+        self.lossFunction = nn.MSELoss()
+
+        weights = []
+        otherParameters = []
+        for parameter in self.model.parameters():
+            if parameter.ndim > 1:
+                weights.append(parameter)
+            else:
+                otherParameters.append(parameter)
+        groups = [
+            {'params': weights, 'weight_decay': self.config.l2},
+            {'params': otherParameters, 'weight_decay': 0.0},
+        ]
+        self.optimizer = torch.optim.Adam(
+            groups,
+            lr = self.config.learningRate,
+            betas = (self.config.beta1, self.config.beta2),
+        )
+
+    def getInput(self, batch):
+        time = batch['features'].get('time')
+        x = self.buildInput(batch['x'], time)
+        return torch.from_numpy(x).to(self.device)
+
+    def trainEpoch(self, epoch):
+        self.model.train()
+        self.dataset.shuffleTraining(self.config.seed + epoch)
+        totalLoss = 0.0
+        totalValues = 0
+        count = self.dataset.getBatchCount('train', self.config.batchSize)
+
+        for batchIndex in range(count):
+            batch = self.dataset.getBatch('train', batchIndex, self.config.batchSize)
+            x = self.getInput(batch)
+            y = torch.from_numpy(batch['y']).to(self.device)
+            self.optimizer.zero_grad()
+            prediction = self.model(x)
+            loss = self.lossFunction(prediction, y)
+            if not torch.isfinite(loss):
+                raise ValueError('Training loss is not finite')
+            loss.backward()
+            if self.config.gradientClip > 0:
+                nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradientClip)
+            self.optimizer.step()
+            totalLoss += loss.item() * y.numel()
+            totalValues += y.numel()
+
+        if totalValues == 0:
+            raise ValueError('No valid training data')
+        return totalLoss / totalValues
+
+    def validate(self):
+        self.model.eval()
+        squaredError = 0.0
+        originalSquaredError = 0.0
+        absoluteError = 0.0
+        totalValues = 0
+        count = self.dataset.getBatchCount('validation', self.config.batchSize)
+
+        with torch.no_grad():
+            for batchIndex in range(count):
+                batch = self.dataset.getBatch('validation', batchIndex, self.config.batchSize)
+                prediction = self.model(self.getInput(batch)).cpu().numpy()
+                error = prediction.astype(np.float64) - batch['y']
+                squaredError += float(np.square(error).sum())
+                scale = self.std[batch['sensorIndex']][:, None, None]
+                originalError = error * scale
+                absoluteError += float(np.abs(originalError).sum())
+                originalSquaredError += float(np.square(originalError).sum())
+                totalValues += error.size
+
+        if totalValues == 0:
+            raise ValueError('No valid validation data')
+        metrics = {
+            'normalizedMSE': squaredError / totalValues,
+            'MAE': absoluteError / totalValues,
+            'RMSE': float(np.sqrt(originalSquaredError / totalValues)),
+        }
+        for value in metrics.values():
+            if not np.isfinite(value):
+                raise ValueError('Validation metrics are not finite')
+        return metrics
+
+    def saveCheckpoint(self, epoch, metrics):
+        checkpoint = {
+            'formatVersion': 2,
+            'modelType': self.config.modelType,
+            'experimentName': self.config.experimentName,
+            'seed': self.config.seed,
+            'selectionMetric': 'validation_MAE_mph',
+            'modelState': self.model.state_dict(),
+            'optimizerState': self.optimizer.state_dict(),
+            'config': self.config.values,
+            'inputSize': self.model.inputSize,
+            'history': self.model.history,
+            'horizon': self.model.horizon,
+            'epoch': epoch,
+            'metrics': metrics,
+            'mean': torch.from_numpy(self.mean),
+            'std': torch.from_numpy(self.std),
+            'sensorIds': self.sensorIds.tolist(),
+            'torchVersion': str(torch.__version__),
+            'numpyVersion': np.__version__,
+        }
+        torch.save(checkpoint, self.checkpointPath)
+        logger.info('Best model saved: epoch=%s, MAE=%.6f, path=%s', epoch, metrics['MAE'], self.checkpointPath)
+
+    def loadCheckpoint(self):
+        checkpoint = torch.load(
+            self.checkpointPath, map_location = 'cpu', weights_only = True
+        )
+        if checkpoint['config'] != self.config.values:
+            raise ValueError('Checkpoint configuration differs from current configuration')
+        if checkpoint['inputSize'] != self.model.inputSize:
+            raise ValueError('Checkpoint input size differs')
+        if checkpoint['history'] != self.model.history:
+            raise ValueError('Checkpoint history length differs')
+        if checkpoint['horizon'] != self.model.horizon:
+            raise ValueError('Checkpoint forecast horizon differs')
+        sensorIds = self.dataset.splits['train'].sensorIds
+        if not np.array_equal(checkpoint['sensorIds'], sensorIds):
+            raise ValueError('Checkpoint sensor order differs')
+        if not np.array_equal(checkpoint['mean'].numpy(), self.mean):
+            raise ValueError('Checkpoint normalization mean differs')
+        if not np.array_equal(checkpoint['std'].numpy(), self.std):
+            raise ValueError('Checkpoint normalization standard deviation differs')
+        self.model.load_state_dict(checkpoint['modelState'])
+        self.model.eval()
+        logger.info('Best model restored: %s', self.checkpointPath)
+        return checkpoint['metrics']
+
+    def train(self):
+        self.config.save(self.configPath)
+        logger.info('Training started: epochs = %s, batchSize = %s', self.config.epochs, self.config.batchSize)
+        bestLoss = float('inf')
+        records = []
+        for epoch in range(self.config.epochs):
+            trainLoss = self.trainEpoch(epoch)
+            metrics = self.validate()
+            record = {
+                'epoch': epoch + 1,
+                'trainMSE': trainLoss,
+                'validationMSE': metrics['normalizedMSE'],
+                'MAE': metrics['MAE'],
+                'RMSE': metrics['RMSE'],
+            }
+            records.append(record)
+            logger.info(
+                'Epoch %s/%s: trainMSE=%.6f, validationMSE=%.6f, MAE=%.6f, RMSE=%.6f',
+                epoch + 1, self.config.epochs, trainLoss,
+                metrics['normalizedMSE'], metrics['MAE'], metrics['RMSE']
+            )
+            if metrics['MAE'] < bestLoss:
+                bestLoss = metrics['MAE']
+                self.saveCheckpoint(epoch + 1, metrics)
+            with open(self.historyPath, 'w', encoding = 'utf-8') as file:
+                json.dump(records, file, indent = 4, allow_nan = False)
+        metrics = self.loadCheckpoint()
+        logger.info('Training finished: best validation MAE=%.6f', metrics['MAE'])
+        return metrics
+
+    def predict(self):
+        logger.info('Test prediction started')
+        self.model.eval()
+        data = self.dataset.splits['test_features']
+        shape = (data.normalizedX.shape[0], self.model.horizon, data.normalizedX.shape[2])
+        predictions = np.full(shape, np.nan, dtype = np.float32)
+        count = self.dataset.getBatchCount('test_features', self.config.batchSize)
+        with torch.no_grad():
+            for batchIndex in range(count):
+                batch = self.dataset.getBatch('test_features', batchIndex, self.config.batchSize)
+                normalized = self.model(self.getInput(batch)).cpu().numpy()[:, :, 0]
+                rows = batch['sampleIndex']
+                sensors = batch['sensorIndex']
+                values = normalized * self.std[sensors, None] + self.mean[sensors, None]
+                if not np.isfinite(values).all():
+                    raise ValueError('Predictions contain NaN or infinity')
+                predictions[rows, :, sensors] = values
+        filePath = self.predictionPath
+        np.savez_compressed(
+            filePath,
+            Y_pred = predictions,
+            valid_mask = data.validMask,
+            timestamps = data.timestamps,
+            sensor_ids = data.sensorIds,
+            sample_id = data.sampleId,
+        )
+        logger.info('Predictions saved: %s', filePath)
+        return filePath
+
+    def createModel(self, inputSize, history, horizon):
+        config = self.config
+        if config.modelType == 'lstm':
+            return TrafficLSTM(config, inputSize, history, horizon)
+        if config.modelType == 'transformer':
+            return TrafficTransformer(config, inputSize, history, horizon)
+        raise ValueError('Unknown model type')
+
+    def buildInput(self, x, timeFeatures):
+        config = self.config
+        indices = config.getTimeFeatureIndices()
+        if indices:
+            if timeFeatures is None:
+                raise ValueError('This model requires time features')
+            if timeFeatures.shape != (x.shape[0], x.shape[1], 3):
+                raise ValueError('Time features must have shape [batch, history, 3]')
+            selected = timeFeatures[:, :, indices]
+            if not np.isfinite(selected).all():
+                raise ValueError('Time features must be finite')
+            x = np.concatenate([x, selected], axis = 2)
+        return x
+
+    def validateSplits(self):
+        splits = self.splits
+        config = self.config
+        mean = self.mean
+        std = self.std
+        sensorIds = self.sensorIds
+        train = splits['train']
+        history = train.normalizedX.shape[1]
+        horizon = train.normalizedY.shape[1]
+        sensorCount = train.normalizedX.shape[2]
+        indices = config.getTimeFeatureIndices()
+        inputSize = 1 + len(indices)
+        if mean.shape != (sensorCount,) or std.shape != (sensorCount,):
+            raise ValueError('Normalization parameters have the wrong shape')
+        if not np.isfinite(mean).all() or not np.isfinite(std).all():
+            raise ValueError('Normalization parameters must be finite')
+        if np.any(std <= 0):
+            raise ValueError('Standard deviations must be positive')
+        previousEnd = None
+        for split in ['train', 'validation', 'test_features']:
+            data = splits[split]
+            if not np.array_equal(data.sensorIds, sensorIds):
+                raise ValueError('Sensor IDs or order differ: ' + split)
+            if data.normalizedX.shape[1] != history:
+                raise ValueError('History lengths differ: ' + split)
+            if data.normalizedY is not None:
+                if data.normalizedY.shape[1] != horizon:
+                    raise ValueError('Forecast horizons differ: ' + split)
+            if indices:
+                if 'time' not in data.features:
+                    raise ValueError('Missing time features: ' + split)
+                if data.features['time'].shape[2] != 3:
+                    raise ValueError('Expected time features in order: sin, cos, weekend')
+            if split != 'test_features' and not data.validMask.any():
+                raise ValueError('No valid data: ' + split)
+            if data.timestamps.dtype.kind != 'M' or np.isnat(data.timestamps).any():
+                raise ValueError('Invalid timestamps: ' + split)
+            if np.any(data.timestamps[1:] <= data.timestamps[:-1]):
+                raise ValueError('Timestamps must increase: ' + split)
+            if previousEnd is not None and data.timestamps[0] <= previousEnd:
+                raise ValueError('Data splits are not in chronological order')
+            previousEnd = data.timestamps[-1]
+        return inputSize, history, horizon
+
+    def setSeed(self):
+        seed = self.config.seed
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+
+    def predictBatch(self, x, sensorIndices, timeFeatures = None):
+        model = self.model
+        if model is None:
+            raise RuntimeError('Load or train a model before prediction')
+        x = np.asarray(x, dtype = np.float32)
+        sensorIndices = np.asarray(sensorIndices)
+        if x.ndim != 3 or x.shape[1:] != (model.history, 1):
+            raise ValueError('x must have shape [batch, history, 1]')
+        if x.shape[0] == 0 or not np.isfinite(x).all():
+            raise ValueError('x must contain valid finite speed values')
+        if sensorIndices.shape != (x.shape[0],) or sensorIndices.dtype.kind not in 'iu':
+            raise ValueError('sensorIndices must contain one integer per sample')
+        sensorCount = len(self.sensorIds)
+        if np.any(sensorIndices < 0) or np.any(sensorIndices >= sensorCount):
+            raise ValueError('sensorIndices are outside the saved sensor order')
+        mean = self.mean[sensorIndices, None, None]
+        std = self.std[sensorIndices, None, None]
+        normalized = (x - mean) / std
+        if timeFeatures is not None:
+            timeFeatures = np.asarray(timeFeatures, dtype = np.float32)
+        inputs = self.buildInput(normalized, timeFeatures)
+        device = next(model.parameters()).device
+        model.eval()
+        with torch.no_grad():
+            prediction = model(torch.from_numpy(inputs).to(device)).cpu().numpy()
+        prediction = prediction * std + mean
+        if not np.isfinite(prediction).all():
+            raise ValueError('Predictions contain NaN or infinity')
+        return prediction
+
+    def loadData(self):
+        from data_preparation import TrafficWindowDataset
+
+        dataDir = self.projectDir / self.config.dataDir
+        logger.info('Loading processed data: %s', dataDir)
+        self.splits = {}
+        self.splits['train'] = ProcessedTrafficData(dataDir / 'train.npz')
+        self.splits['validation'] = ProcessedTrafficData(dataDir / 'validation.npz')
+        self.splits['test_features'] = ProcessedTrafficData(
+            dataDir / 'test_features.npz', requireTargets = False
+        )
+        with np.load(dataDir / 'norm_params.npz', allow_pickle = False) as raw:
+            self.mean = raw['mean'].astype(np.float32)
+            self.std = raw['std'].astype(np.float32)
+            self.sensorIds = raw['sensor_ids']
+            if 'method' in raw.files and raw['method'].item() != 'zscore':
+                raise ValueError('Only zscore normalization is supported')
+        self.inputSize, self.history, self.horizon = self.validateSplits()
+        self.dataset = TrafficWindowDataset(self.splits)
+        for name, data in self.splits.items():
+            logger.info('Data loaded: split=%s, shape=%s, validPairs=%s', name, data.normalizedX.shape, int(data.validMask.sum()))
+
+    def preparePaths(self, runName):
+        self.config.validateName(runName)
+        directory = self.projectDir / self.config.checkpointDir / self.config.modelType
+        name = self.config.experimentName + '_seed_' + str(self.config.seed) + '_' + runName
+        self.checkpointPath = directory / (name + '.pt')
+        self.configPath = directory / (name + '.json')
+        self.historyPath = directory / (name + '_history.json')
+        self.metricsPath = directory / (name + '_metrics.json')
+        self.predictionPath = directory / (name + '_predictions.npz')
+        return [
+            self.checkpointPath,
+            self.configPath,
+            self.historyPath,
+            self.metricsPath,
+            self.predictionPath,
+        ]
+
+    def run(self, experimentName = None, seed = None, runName = 'run_01'):
+        try:
+            if self.config is None or self.config.settings is None:
+                raise ValueError('Load an experiment configuration before training')
+            names = self.config.selectExperiments(experimentName)
+            seeds = self.config.settings['seeds']
+            if seed is not None:
+                seeds = [seed]
+            trainers = []
+            outputPaths = set()
+            for name in names:
+                for currentSeed in seeds:
+                    config = self.config.createExperiment(name, currentSeed)
+                    trainer = Trainer(config, self.projectDir)
+                    paths = trainer.preparePaths(runName)
+                    for path in paths:
+                        resolved = path.resolve()
+                        if resolved in outputPaths:
+                            raise ValueError('Output paths must be different: ' + str(path))
+                        if path.exists():
+                            raise FileExistsError('Output already exists; choose another runName: ' + str(path))
+                        outputPaths.add(resolved)
+                    trainers.append(trainer)
+            logger.info('Training runs: %s', len(trainers))
+        except Exception:
+            logger.exception('Training setup failed')
+            raise
+
+        modelPaths = []
+        for trainer in trainers:
+            trainer.runExperiment()
+            modelPaths.append(trainer.checkpointPath)
+        return modelPaths
+
+    def runExperiment(self):
+        try:
+            logger.info('Experiment started: model=%s, experiment=%s, seed=%s', self.config.modelType, self.config.experimentName, self.config.seed)
+            self.checkpointPath.parent.mkdir(parents = True, exist_ok = True)
+            self.setSeed()
+            self.loadData()
+            self.prepareModel()
+            logger.info('Model created: device=%s, inputSize=%s, history=%s, horizon=%s', self.device, self.inputSize, self.history, self.horizon)
+            metrics = self.train()
+            with open(self.metricsPath, 'w', encoding = 'utf-8') as file:
+                json.dump(
+                    {
+                        'split': 'validation',
+                        'MAEUnit': 'mph',
+                        'RMSEUnit': 'mph',
+                        'normalizedMSEUnit': 'standardized_speed_squared',
+                        'metrics': metrics,
+                    },
+                    file, indent = 4, allow_nan = False
+                )
+            self.predict()
+            logger.info('Experiment finished: %s', self.checkpointPath)
+        except Exception:
+            logger.exception('Experiment failed')
+            raise
+
+    def loadModel(self, filePath, device = 'cpu'):
+        logger.info('Loading model: %s', filePath)
+        checkpoint = torch.load(filePath, map_location = 'cpu', weights_only = True)
+        if checkpoint.get('formatVersion') != 2:
+            raise ValueError('Unsupported model file format')
+        if checkpoint['modelType'] == 'lstm':
+            config = LSTMConfig()
+        elif checkpoint['modelType'] == 'transformer':
+            config = TransformerConfig()
+        else:
+            raise ValueError('Unknown saved model type')
+        config.restore(checkpoint['config'])
+        if checkpoint['inputSize'] != 1 + len(config.getTimeFeatureIndices()):
+            raise ValueError('Saved input size differs from saved feature settings')
+        mean = checkpoint['mean'].numpy()
+        std = checkpoint['std'].numpy()
+        sensorIds = np.asarray(checkpoint['sensorIds'])
+        sensorCount = len(sensorIds)
+        if mean.shape != (sensorCount,) or std.shape != (sensorCount,):
+            raise ValueError('Saved normalization parameters have the wrong shape')
+        if not np.isfinite(mean).all() or not np.isfinite(std).all() or np.any(std <= 0):
+            raise ValueError('Saved normalization parameters are invalid')
+        self.config = config
+        self.inputSize = checkpoint['inputSize']
+        self.history = checkpoint['history']
+        self.horizon = checkpoint['horizon']
+        self.device = torch.device(device)
+        self.model = self.createModel(self.inputSize, self.history, self.horizon)
+        self.model.load_state_dict(checkpoint['modelState'])
+        self.model.to(self.device)
+        self.model.eval()
+        self.mean = mean
+        self.std = std
+        self.sensorIds = sensorIds
+        self.dataset = None
+        self.optimizer = None
+        logger.info('Model loaded: type=%s, experiment=%s, epoch=%s', config.modelType, config.experimentName, checkpoint['epoch'])
+        return self.model
+
+
+def main():
+    projectDir = Path(__file__).resolve().parent.parent
+    
+    #config = LSTMConfig()
+    #config.load(projectDir / 'config/lstm.json')
+    
+    config = TransformerConfig()
+    config.load(projectDir / 'config/transformer.json')
+    
+    trainer = Trainer(config)
+    trainer.run()
+
+
+if __name__ == '__main__':
+    main()
