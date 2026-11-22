@@ -1,0 +1,49 @@
+{
+    "modelType": "lstm",
+    "parameters": {
+        "dataDir": "processed",
+        "checkpointDir": "checkpoints",
+        "batchSize": 256,
+        "epochs": 20,
+        "learningRate": 0.001,
+        "beta1": 0.9,
+        "beta2": 0.999,
+        "l2": 0.0001,
+        "gradientClip": 1.0,
+        "device": "auto",
+        "useTimeOfDay": true,
+        "useWeekend": true,
+        "dropout": 0.1,
+        "useBatchNorm": false,
+        "initialization": "xavier",
+        "hiddenSize": 64,
+        "numLayers": 1
+    },
+    "ablation": {
+        "enabled": false,
+        "experiments": {
+            "speed_only": {
+                "useTimeOfDay": false,
+                "useWeekend": false
+            },
+            "no_time_of_day": {
+                "useTimeOfDay": false
+            },
+            "no_weekend": {
+                "useWeekend": false
+            },
+            "no_dropout": {
+                "dropout": 0.0
+            },
+            "no_l2": {
+                "l2": 0.0
+            },
+            "no_gradient_clip": {
+                "gradientClip": 0.0
+            }
+        }
+    },
+    "seeds": [
+        42
+    ]
+}
