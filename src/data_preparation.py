@@ -6,9 +6,10 @@ MINUTES_PER_DAY = 24 * 60
 DAY_PER_WEEK = 7
 DIMENSION_NUM_3 = 3
 MAX_SPEED_CHECK = 120
-BATCH_SIZE = 64
-SEED_NUM = 42
 STEP_MINUTES = 5
+
+NORMALIZE_METHOD = 'zscore'
+FEATURE_TIME = 'time'
 
 logger = get_logger(__name__)
 
@@ -90,53 +91,78 @@ class TrafficCleaner:
         x = data.x
         y = data.y
 
+        # Validate the input data of X
         if not isinstance(x, np.ndarray):
             raise ValueError('x must be a NumPy array')
+        
         if x.ndim != DIMENSION_NUM_3 or min(x.shape) <= 0:
             raise ValueError('x must have shape [samples, history, sensors]')
+        
         if x.dtype.kind not in 'fiu':
             raise ValueError('x must contain real numeric values')
 
         sampleCount = x.shape[0]
         sensorCount = x.shape[2]
 
+        # Validate the input data of validMask
         if not isinstance(data.validMask, np.ndarray):
             raise ValueError('validMask must be a NumPy array')
+        
         if data.validMask.shape != (sampleCount, sensorCount):
             raise ValueError('validMask must have shape [samples, sensors]')
+        
         if data.validMask.dtype != np.bool_:
             raise ValueError('validMask must contain boolean values')
+
+        # Validate the input data of sensorIds
         if not isinstance(data.sensorIds, np.ndarray):
             raise ValueError('sensorIds must be a NumPy array')
+        
         if data.sensorIds.shape != (sensorCount,):
             raise ValueError('sensorIds has the wrong shape')
+        
         # Unicode string integer unsigned interger
         if data.sensorIds.dtype.kind not in 'USiu':
             raise ValueError('Sensor IDs must be strings or integers')
+        
         if np.any(np.char.strip(data.sensorIds.astype(str)) == ''):
             raise ValueError('Sensor IDs must not be empty')
+
+        # Validate the input data of sampleId
         if not isinstance(data.sampleId, np.ndarray):
             raise ValueError('sampleId must be a NumPy array')
+        
         if data.sampleId.shape != (sampleCount,):
             raise ValueError('sampleId has the wrong shape')
-		# Unicode string integer unsigned interger
+		
+        # Unicode string integer unsigned interger
         if data.sampleId.dtype.kind not in 'USiu':
             raise ValueError('Sample IDs must be strings or integers')
+        
         if np.any(np.char.strip(data.sampleId.astype(str)) == ''):
             raise ValueError('Sample IDs must not be empty')
-        if not isinstance(data.timestamps, np.ndarray):
+
+        # Validate the input data of timestamps
+        if not isinstance(data.timestamps, np.ndarray):      
             raise ValueError('timestamps must be a NumPy array')
+        
         if data.timestamps.shape != (sampleCount,):
             raise ValueError('timestamps has the wrong shape')
+        
         if data.timestamps.dtype.kind != 'M' or np.isnat(data.timestamps).any():
             raise ValueError('timestamps must contain valid datetime64 values')
+        
         if np.any(data.timestamps[1:] <= data.timestamps[:-1]):
             raise ValueError('Timestamps must be strictly increasing')
+
+        # Validate the input data of sensorIds and sampleId uniqueness
         if len(np.unique(data.sensorIds)) != sensorCount:
             raise ValueError('Sensor IDs must be unique')
+        
         if len(np.unique(data.sampleId)) != sampleCount:
             raise ValueError('Sample IDs must be unique within each split')
 
+        # Validate the input data of y
         if y is not None:
             if not isinstance(y, np.ndarray):
                 raise ValueError('y must be a NumPy array')
@@ -152,17 +178,22 @@ class TrafficCleaner:
         x = data.x
         y = data.y
 
+        # Validate the x infinity and negative values
         validX = np.isfinite(x)
         validX[x < 0] = False
 
+        # Validate the x maxSpeed values
         if self.maxSpeed is not None:
             validX[x > self.maxSpeed] = False
 
+        # axis = 0 is the sample , axis = 1 is the history, axis = 2 is the sensor
         validHistory = validX.all(axis = 1)
 
         validMask = data.validMask.copy()
 		
         validMask[validHistory == False] = False
+
+        validFuture = None
 
         if y is not None:
             validY = np.isfinite(y)
@@ -173,6 +204,8 @@ class TrafficCleaner:
 
                 validFuture = validY.all(axis = 1)
                 validMask[validFuture == False] = False
+
+        self.logInvalidData(data, validMask, validHistory, validFuture)
 
         if not validMask.any():
             raise ValueError('No valid sample-sensor pairs remain after cleaning')
@@ -187,6 +220,62 @@ class TrafficCleaner:
 
         return data
 
+    def logInvalidData(self, data, validMask, validHistory, validFuture = None):
+
+        x = data.x
+        y = data.y
+
+        # count the number of invalid sample-sensor pairs in the original validMask,
+        # new invalid pairs, and total invalid pairs
+        originalInvalidCount = np.count_nonzero(~data.validMask)
+        newInvalidCount = np.count_nonzero(data.validMask & ~validMask)
+        totalInvalidCount = np.count_nonzero(~validMask)
+
+        logger.info(
+            f"Sample-sensor pairs: total = {validMask.size}, "
+            f"original invalid = {originalInvalidCount}, "
+            f"new invalid = {newInvalidCount}, "
+            f"total invalid = {totalInvalidCount}"
+        )
+
+        logger.info(f"NaN count in X: {np.count_nonzero(np.isnan(x))}")
+
+        if y is not None:
+            logger.info(f"NaN count in Y: {np.count_nonzero(np.isnan(y))}")
+
+        invalidPairs = np.argwhere(~validMask)
+
+        '''
+        for sampleIndex, sensorIndex in invalidPairs:
+
+            reasons = []
+
+            if not data.validMask[sampleIndex, sensorIndex]:
+                reasons.append("original validMask = False")
+
+            if not validHistory[sampleIndex, sensorIndex]:
+                reasons.append("invalid X")
+
+            if validFuture is not None and not validFuture[sampleIndex, sensorIndex]:
+                reasons.append("invalid Y")
+
+            logger.info(
+                f"Invalid pair: "
+                f"sampleIndex={sampleIndex}, "
+                f"sampleId={data.sampleId[sampleIndex]}, "
+                f"sensorIndex={sensorIndex}, "
+                f"sensorId={data.sensorIds[sensorIndex]}, "
+                f"timestamp={data.timestamps[sampleIndex]}, "
+                f"reason={', '.join(reasons)}"
+            )
+
+            xRow = x[sampleIndex, :, sensorIndex]
+            logger.info("Original X: " + np.array2string(xRow, threshold=xRow.size))
+
+            if y is not None:
+                yRow = y[sampleIndex, :, sensorIndex]
+                logger.info("Original Y: " + np.array2string(yRow, threshold=yRow.size))
+        '''
 
 class TrafficZScoreNormalizer:
 
@@ -212,6 +301,8 @@ class TrafficZScoreNormalizer:
             mean[sensorIndex] = np.mean(values, dtype = np.float64)
             std[sensorIndex] = np.std(values, dtype = np.float64)
 
+            # If the standard deviation is too small, 
+            # set it to 1.0 to avoid division by zero during normalization
             if std[sensorIndex] < 0.00000001:
                 std[sensorIndex] = 1.0
         
@@ -241,8 +332,10 @@ class TrafficZScoreNormalizer:
         normalizedY = None
         if data.y is not None:
             normalizedY = (data.y - self.mean) / self.std
+        
         data.normalizedX = normalizedX
         data.normalizedY = normalizedY
+
         return data
 
 
@@ -251,6 +344,7 @@ class TrafficTimeFeatureBuilder:
     def __init__(self, stepMinutes = STEP_MINUTES, enabled = True):
         if not isinstance(stepMinutes, int) or stepMinutes <= 0:
             raise ValueError('stepMinutes must be a positive integer')
+        
         self.stepMinutes = stepMinutes
         self.enabled = enabled
 
@@ -275,7 +369,7 @@ class TrafficTimeFeatureBuilder:
             weekday = (day + 3) % DAY_PER_WEEK
 
             angle = 2 * np.pi * minute / MINUTES_PER_DAY
-            
+
             # Compute sine and cosine of the angle to represent time of day
             timeSin = np.sin(angle)
             timeCos = np.cos(angle)
@@ -283,7 +377,7 @@ class TrafficTimeFeatureBuilder:
             isWeekend = weekday >= 5
 
             # Stack the time features along the last axis to create a 3D array of shape [samples, history, features]
-            features['time'] = np.stack([timeSin, timeCos, isWeekend], axis = 2).astype(np.float32)
+            features[FEATURE_TIME] = np.stack([timeSin, timeCos, isWeekend], axis = 2).astype(np.float32)
         
         data.features = features
 
@@ -312,24 +406,31 @@ class TrafficDataPreparer:
             if split == 'train':
                 if clean.y is None:
                     raise ValueError('Training targets are required')
+
                 history = clean.x.shape[1]
                 horizon = clean.y.shape[1]
                 sensorIds = clean.sensorIds.copy()
                 self.normalizer.fit(clean)
                 norm = self.normalizer.transform(clean)
+
             else:
                 if not np.array_equal(clean.sensorIds, sensorIds):
                     raise ValueError('Sensor IDs must match across splits')
+                
                 if clean.x.shape[1] != history:
                     raise ValueError('History lengths must match across splits')
+                
                 if clean.y is not None and clean.y.shape[1] != horizon:
                     raise ValueError('Forecast horizons must match across splits')
+                
                 if raw.timestamps[0] <= splits['train'].timestamps[-1]:
                     raise ValueError('Held-out forecast origins must follow training')
+                
                 if split == 'test_features':
                     if raw.timestamps[0] <= splits['validation'].timestamps[-1]:
                         raise ValueError('Test forecast origins must follow validation')
                 norm = self.normalizer.transform(clean)
+            
             result = self.featureBuilder.build(norm)
             splits[split] = result
 
@@ -337,13 +438,18 @@ class TrafficDataPreparer:
     
     def saveTrafficData(self,splits, normalizer, outputDir):
         for split in ['train', 'validation', 'test_features']:
+        
             if split not in splits:
                 raise RuntimeError('Call prepare() before saveData()')
+            
             data = splits[split]
+
             if data.normalizedX is None:
                 raise RuntimeError('Normalized inputs are not available: ' + split)
+            
             if split != 'test_features' and data.normalizedY is None:
                 raise RuntimeError('Normalized targets are not available: ' + split)
+        
         if normalizer.mean is None or normalizer.std is None:
             raise RuntimeError('Training normalization parameters are not available')
 
@@ -359,6 +465,7 @@ class TrafficDataPreparer:
                 'sensor_ids': data.sensorIds,
                 'sample_id': data.sampleId,
             }
+
             if data.normalizedY is not None:
                 arrays['normalizedY'] = data.normalizedY
             for name in data.features:
@@ -366,73 +473,13 @@ class TrafficDataPreparer:
 
             np.savez_compressed(outputDir / (split + '.npz'), **arrays)
 
+        # Save the normalization parameters to a separate file
         np.savez_compressed(
-        outputDir / 'norm_params.npz',
-        mean = normalizer.mean,
-        std = normalizer.std,
-        sensor_ids = normalizer.sensorIds,
-        method = np.array('zscore'),
-    )
-
-
-class TrafficWindowDataset:
-
-    def __init__(self, splits):
-        self.splits = splits
-        self.sampleRows = {}
-        self.sensorRows = {}
-
-        for split in splits:
-            data = splits[split]
-            rows, sensors = np.nonzero(data.validMask)
-            self.sampleRows[split] = rows
-            self.sensorRows[split] = sensors
-
-    def getBatchCount(self, split, batchSize = BATCH_SIZE):
-        if not isinstance(batchSize, int) or batchSize <= 0:
-            raise ValueError('batchSize must be a positive integer')
-        if split not in self.splits:
-            raise ValueError('Split is not prepared: ' + str(split))
-        pairCount = len(self.sampleRows[split])
-        return (pairCount + batchSize - 1) // batchSize
-
-    def shuffleTraining(self, seed = SEED_NUM):
-        if 'train' not in self.splits:
-            raise RuntimeError('Call prepare() first')
-        order = np.arange(len(self.sampleRows['train']))
-        rng = np.random.default_rng(seed)
-        rng.shuffle(order)
-        self.sampleRows['train'] = self.sampleRows['train'][order]
-        self.sensorRows['train'] = self.sensorRows['train'][order]
-
-    def getBatch(self, split, batchIndex, batchSize = BATCH_SIZE):
-        count = self.getBatchCount(split, batchSize)
-        if not isinstance(batchIndex, int) or batchIndex < 0 or batchIndex >= count:
-            raise IndexError('batchIndex is out of range')
-        start = batchIndex * batchSize
-        end = start + batchSize
-        rows = self.sampleRows[split][start:end]
-        sensors = self.sensorRows[split][start:end]
-        data = self.splits[split]
-        x = data.normalizedX[rows, :, sensors]
-        x = np.expand_dims(x, axis=2)
-        y = None
-        if data.normalizedY is not None:
-            y = data.normalizedY[rows, :, sensors]
-            y = np.expand_dims(y, axis=2)
-        features = {}
-        for name in data.features:
-            features[name] = data.features[name][rows]
-        return {
-            'x': x,
-            'y': y,
-            'features': features,
-            'sampleIndex': rows.copy(),
-            'sensorIndex': sensors.copy(),
-            'sampleId': data.sampleId[rows],
-            'sensorId': data.sensorIds[sensors],
-            'timestamps': data.timestamps[rows],
-        }
+            outputDir / 'norm_params.npz',
+            mean = normalizer.mean,
+            std = normalizer.std,
+            sensor_ids = normalizer.sensorIds,
+            method = np.array(NORMALIZE_METHOD))
 
 
 def main():
@@ -446,12 +493,7 @@ def main():
     normalizer = TrafficZScoreNormalizer()
     featureBuilder = TrafficTimeFeatureBuilder()
 
-    preparer = TrafficDataPreparer(
-        loader,
-        cleaner,
-        normalizer,
-        featureBuilder,
-    )
+    preparer = TrafficDataPreparer(loader, cleaner, normalizer, featureBuilder)
 
     splits = preparer.prepare()
     preparer.saveTrafficData(splits, normalizer, outputDir)

@@ -6,13 +6,17 @@ from pathlib import Path
 
 from log_config import get_logger
 
-
 logger = get_logger(__name__)
+
+FULL_EXPERIMENT_NAME = "full"
+ABLATION_EXPERIMENT_NAME = "ablation"
 
 class TrainingConfig:
 
     def __init__(self):
+
         self.defaults = {
+            'seed': 42,
             'dataDir': 'processed',
             'checkpointDir': 'checkpoints',
             'batchSize': 256,
@@ -20,46 +24,53 @@ class TrainingConfig:
             'learningRate': 0.001,
             'beta1': 0.9,
             'beta2': 0.999,
+            'useL2': True,
             'l2': 0.0001,
+            'useGradientClip': True,
             'gradientClip': 1.0,
             'device': 'auto',
             'useTimeOfDay': True,
             'useWeekend': True,
+            'useDropout': True,
             'dropout': 0.1,
             'useBatchNorm': False,
             'initialization': 'xavier',
-            'numLayers': 1,
+            #'numLayers': 1,
         }
-
         self.settings = None
 
     def load(self, filePath):
-        logger.info('Reading configuration: %s', filePath)
+
+        logger.info('Reading configuration: %s', filePath)   
         with open(filePath, 'r', encoding = 'utf-8') as file:
             settings = json.load(file)
+        
         self.validateSettings(settings)
         self.settings = settings
-        self.applyExperiment('full', settings['seeds'][0])
+        self.applyExperiment(self.selectExperiments()[0], settings['parameters']['seed'])    
         logger.info('Configuration loaded: model = %s', self.modelType)
 
     def createExperiment(self, experimentName, seed):
+        # deepcopy is used to avoid modifying 
+        # the original configuration when applying an experiment
         config = copy.deepcopy(self)
         config.applyExperiment(experimentName, seed)
         return config
 
     def applyExperiment(self, experimentName, seed):
         settings = self.settings
+
         if settings['modelType'] != self.modelType:
             raise ValueError('Configuration model type differs')
+        
         self.validateName(experimentName)
+
+        # Apply all switches to one training configuration
+        self.selectExperiments(experimentName)
         overrides = {}
-        if experimentName != 'full':
-            if not settings['ablation']['enabled']:
-                raise ValueError('Ablation experiments are disabled')
-            experiments = settings['ablation']['experiments']
-            if experimentName not in experiments:
-                raise ValueError('Unknown experiment: ' + experimentName)
-            overrides = experiments[experimentName]
+        if settings['ablation']['enabled']:
+            for name, enabled in settings['ablation']['experiments'].items():
+                overrides[name] = settings['parameters'].get(name, self.defaults[name]) if enabled else False
 
         values = self.defaults.copy()
         for source in [settings['parameters'], overrides]:
@@ -94,7 +105,8 @@ class TrainingConfig:
             raise ValueError('device must be auto, cpu or cuda')
         if self.values['initialization'] not in ['default', 'xavier']:
             raise ValueError('initialization must be default or xavier')
-        for name in ['batchSize', 'epochs', 'numLayers']:
+        # for name in ['batchSize', 'epochs', 'numLayers']:
+        for name in ['batchSize', 'epochs']:
             self.validatePositiveInteger(name)
         for name in ['learningRate', 'beta1', 'beta2', 'l2', 'gradientClip', 'dropout']:
             value = self.values[name]
@@ -108,7 +120,8 @@ class TrainingConfig:
             if self.values[name] < 0 or self.values[name] >= 1:
                 raise ValueError(name + ' must be between 0 and 1, excluding 1')
         self.validateSeed(self.values['seed'])
-        for name in ['useTimeOfDay', 'useWeekend', 'useBatchNorm']:
+        for name in ['useTimeOfDay', 'useWeekend', 'useBatchNorm',
+                     'useDropout', 'useL2', 'useGradientClip']:
             if type(self.values[name]) is not bool:
                 raise ValueError(name + ' must be true or false')
         for name in ['dataDir', 'checkpointDir']:
@@ -131,16 +144,32 @@ class TrainingConfig:
         self.learningRate = self.values['learningRate']
         self.beta1 = self.values['beta1']
         self.beta2 = self.values['beta2']
-        self.l2 = self.values['l2']
-        self.gradientClip = self.values['gradientClip']
         self.device = self.values['device']
+        self.useL2 = self.values['useL2']
+        self.initialization = self.values['initialization']
+        # self.numLayers = self.values['numLayers']
+        self.useBatchNorm = self.values['useBatchNorm']
+        self.useGradientClip = self.values['useGradientClip']
+        self.useDropout = self.values['useDropout']
         self.useTimeOfDay = self.values['useTimeOfDay']
         self.useWeekend = self.values['useWeekend']
-        self.dropout = self.values['dropout']
-        self.useBatchNorm = self.values['useBatchNorm']
-        self.initialization = self.values['initialization']
-        self.numLayers = self.values['numLayers']
 
+        if self.useL2:
+            self.l2 = self.values['l2']
+        else:
+            self.l2 = 0.0
+
+        if self.useGradientClip:
+            self.gradientClip = self.values['gradientClip']
+        else:
+            self.gradientClip = 0.0
+        
+        if self.useDropout:
+            self.dropout = self.values['dropout']
+        else:
+            self.dropout = 0.0
+
+    # According to the configuration, return the indices of the time features
     def getTimeFeatureIndices(self):
         indices = []
         if self.useTimeOfDay:
@@ -162,53 +191,46 @@ class TrainingConfig:
             raise ValueError('seed must be an integer between 0 and 4294967295')
 
     def selectExperiments(self, experimentName = None):
-        settings = self.settings
-        enabled = settings['ablation']['enabled']
-        experiments = settings['ablation']['experiments']
-        if experimentName is not None:
-            if experimentName == 'full':
-                return ['full']
-            if not enabled:
-                raise ValueError('Set ablation.enabled to true before selecting an ablation')
-            if experimentName not in experiments:
-                raise ValueError('Unknown experiment: ' + experimentName)
-            return [experimentName]
-        names = ['full']
-        if enabled:
-            names.extend(experiments)
-        return names
+        name = FULL_EXPERIMENT_NAME
+        if self.settings['ablation']['enabled']:
+            name = ABLATION_EXPERIMENT_NAME
+
+        if experimentName is not None and experimentName != name:
+            raise ValueError('Experiment name must match the current configuration: ' + name)
+        return [name]
 
     def validateSettings(self, settings):
         if not isinstance(settings, dict):
             raise ValueError('Configuration must contain a JSON object')
-        if set(settings) != {'modelType', 'parameters', 'seeds', 'ablation'}:
-            raise ValueError('Configuration requires modelType, parameters, seeds and ablation')
-        seeds = settings['seeds']
-        if not isinstance(seeds, list) or not seeds:
-            raise ValueError('seeds must be a nonempty list')
-        for seed in seeds:
-            self.validateSeed(seed)
-        if len(set(seeds)) != len(seeds):
-            raise ValueError('seeds must not contain duplicates')
+        
+        if set(settings) != {'modelType', 'parameters', 'ablation'}:
+            raise ValueError('Configuration requires modelType, parameters and ablation')
+
+        parameters = settings['parameters']
+        if not isinstance(parameters, dict):
+            raise ValueError('Parameters must be a JSON object')
+        if 'seed' not in parameters:
+            raise ValueError('parameters requires seed')
+        self.validateSeed(parameters['seed'])
+
         ablation = settings['ablation']
         if not isinstance(ablation, dict) or set(ablation) != {'enabled', 'experiments'}:
             raise ValueError('ablation requires enabled and experiments')
         if type(ablation['enabled']) is not bool:
             raise ValueError('ablation.enabled must be true or false')
-        if not isinstance(ablation['experiments'], dict):
-            raise ValueError('experiments must be a JSON object')
+
+        experiments = ablation['experiments']
+        fields = {'useTimeOfDay', 'useWeekend', 'useDropout',
+                  'useL2', 'useGradientClip'}
+        if not isinstance(experiments, dict) or set(experiments) != fields:
+            raise ValueError('experiments requires useTimeOfDay, useWeekend, '
+                             'useDropout, useL2 and useGradientClip')
+        for name in fields:
+            if type(experiments[name]) is not bool:
+                raise ValueError('experiments.' + name + ' must be true or false')
+
         if settings['modelType'] != self.modelType:
             raise ValueError('Configuration model type differs')
-        for name, overrides in ablation['experiments'].items():
-            self.validateName(name)
-            if name == 'full':
-                raise ValueError('full is reserved for the unchanged base configuration')
-            if not isinstance(overrides, dict):
-                raise ValueError('Experiment overrides must be a JSON object')
-            for field in overrides:
-                if field not in self.defaults:
-                    raise ValueError('Unknown configuration field: ' + field)
-
 
 class LSTMConfig(TrainingConfig):
 
@@ -216,14 +238,20 @@ class LSTMConfig(TrainingConfig):
         super().__init__()
         self.modelType = 'lstm'
         self.defaults['hiddenSize'] = 64
+        self.defaults['numLayers'] = 1
 
     def validate(self):
         super().validate()
-        self.validatePositiveInteger('hiddenSize')
+        # self.validatePositiveInteger('hiddenSize')
+        # self.validatePositiveInteger('numLayers')
+        for name in ['hiddenSize', 'numLayers']:
+            self.validatePositiveInteger(name)
+
 
     def assignValues(self):
         super().assignValues()
         self.hiddenSize = self.values['hiddenSize']
+        self.numLayers = self.values['numLayers']
 
 
 class TransformerConfig(TrainingConfig):
@@ -248,3 +276,4 @@ class TransformerConfig(TrainingConfig):
         self.modelSize = self.values['modelSize']
         self.numHeads = self.values['numHeads']
         self.feedforwardSize = self.values['feedforwardSize']
+

@@ -1,6 +1,7 @@
 {
     "modelType": "transformer",
     "parameters": {
+        "seed": 42,
         "dataDir": "processed",
         "checkpointDir": "checkpoints",
         "batchSize": 256,
@@ -22,30 +23,13 @@
         "numLayers": 2
     },
     "ablation": {
-		"enabled": false,
-		"experiments": {
-			"speed_only": {
-				"useTimeOfDay": false,
-				"useWeekend": false
-			},
-			"no_time_of_day": {
-				"useTimeOfDay": false
-			},
-			"no_weekend": {
-				"useWeekend": false
-			},
-			"no_dropout": {
-				"useDropout": false
-			},
-			"no_l2": {
-				"useL2": false
-			},
-			"no_gradient_clip": {
-				"useGradientClip": false
-			}
+        "enabled": false,
+        "experiments": {
+            "useTimeOfDay": true,
+            "useWeekend": true,
+            "useDropout": true,
+            "useL2": false,
+            "useGradientClip": false
         }
-    },
-    "seeds": [
-        42
-    ]
+    }
 }
