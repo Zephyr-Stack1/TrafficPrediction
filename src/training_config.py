@@ -8,53 +8,80 @@ from log_config import get_logger
 
 logger = get_logger(__name__)
 
+DEFAULT_SEED = 42
+DEFAULT_EPOCHS = 20
+DEFAULT_BETA1 = 0.9
+DEFAULT_BETA2 = 0.999
+DEFAULT_L2 = 0.0001
+DEFAULT_DROPOUT = 0.1
+DEFAULT_BATCH_SIZE = 256
+DEFAULT_GRADIENT_CLIP = 1.0
+DEFAULT_LEARNING_RATE = 0.001
+DEFAULT_INITIALIZATION = 'xavier'
+
+DEFAULT_LSTM_HIDDEN_SIZE = 64
+DEFAULT_LSTM_NUM_LAYERS = 1
+
+DEFAULT_TRANSFORMER_NUM_LAYERS = 2
+DEFAULT_TRANSFORMER_MODEL_SIZE = 64
+DEFAULT_TRANSFORMER_NUM_HEADS = 4
+DEFAULT_TRANSFORMER_FEEDFORWARD_SIZE = 128
+
+PROCESSED_DATA_DIR = 'processed'
+CHECKPOINT_DIR = 'checkpoints'
+
 FULL_EXPERIMENT_NAME = "full"
 ABLATION_EXPERIMENT_NAME = "ablation"
+
 
 class TrainingConfig:
 
     def __init__(self):
 
         self.defaults = {
-            'seed': 42,
-            'dataDir': 'processed',
-            'checkpointDir': 'checkpoints',
-            'batchSize': 256,
-            'epochs': 20,
-            'learningRate': 0.001,
-            'beta1': 0.9,
-            'beta2': 0.999,
+            'seed': DEFAULT_SEED,
+            'dataDir': PROCESSED_DATA_DIR,
+            'checkpointDir': CHECKPOINT_DIR,
+            'batchSize': DEFAULT_BATCH_SIZE,
+            'epochs': DEFAULT_EPOCHS,
+            'learningRate': DEFAULT_LEARNING_RATE,
+            'beta1': DEFAULT_BETA1,
+            'beta2': DEFAULT_BETA2,
             'useL2': True,
-            'l2': 0.0001,
+            'l2': DEFAULT_L2,
             'useGradientClip': True,
-            'gradientClip': 1.0,
+            'gradientClip': DEFAULT_GRADIENT_CLIP,
             'device': 'auto',
             'useTimeOfDay': True,
             'useWeekend': True,
             'useDropout': True,
-            'dropout': 0.1,
+            'dropout': DEFAULT_DROPOUT,
             'useBatchNorm': False,
-            'initialization': 'xavier',
+            'initialization': DEFAULT_INITIALIZATION}
             #'numLayers': 1,
-        }
+
         self.settings = None
 
     def load(self, filePath):
 
         logger.info('Reading configuration: %s', filePath)   
+
         with open(filePath, 'r', encoding = 'utf-8') as file:
             settings = json.load(file)
         
         self.validateSettings(settings)
         self.settings = settings
         self.applyExperiment(self.selectExperiments()[0], settings['parameters']['seed'])    
+        
         logger.info('Configuration loaded: model = %s', self.modelType)
 
     def createExperiment(self, experimentName, seed):
+        
         # deepcopy is used to avoid modifying 
         # the original configuration when applying an experiment
         config = copy.deepcopy(self)
         config.applyExperiment(experimentName, seed)
+
         return config
 
     def applyExperiment(self, experimentName, seed):
@@ -89,48 +116,63 @@ class TrainingConfig:
         self.assignValues()
 
     def restore(self, values):
+
         expected = set(self.defaults)
         expected.update(['modelType', 'experimentName', 'seed'])
+
         if set(values) != expected:
             raise ValueError('Saved configuration fields differ from this model')
+        
         if values['modelType'] != self.modelType:
             raise ValueError('Saved model type differs')
+        
         self.values = values.copy()
         self.validateName(self.values['experimentName'])
         self.validate()
         self.assignValues()
 
     def validate(self):
+
         if self.values['device'] not in ['auto', 'cpu', 'cuda']:
             raise ValueError('device must be auto, cpu or cuda')
+        
         if self.values['initialization'] not in ['default', 'xavier']:
             raise ValueError('initialization must be default or xavier')
+        
         # for name in ['batchSize', 'epochs', 'numLayers']:
         for name in ['batchSize', 'epochs']:
             self.validatePositiveInteger(name)
+        
         for name in ['learningRate', 'beta1', 'beta2', 'l2', 'gradientClip', 'dropout']:
             value = self.values[name]
             if type(value) not in [int, float] or not math.isfinite(value):
                 raise ValueError(name + ' must be a finite number')
+        
         if self.values['learningRate'] <= 0:
             raise ValueError('learningRate must be positive')
+        
         if self.values['l2'] < 0 or self.values['gradientClip'] < 0:
             raise ValueError('l2 and gradientClip must not be negative')
+        
         for name in ['beta1', 'beta2', 'dropout']:
             if self.values[name] < 0 or self.values[name] >= 1:
                 raise ValueError(name + ' must be between 0 and 1, excluding 1')
+        
         self.validateSeed(self.values['seed'])
+        
         for name in ['useTimeOfDay', 'useWeekend', 'useBatchNorm',
                      'useDropout', 'useL2', 'useGradientClip']:
             if type(self.values[name]) is not bool:
                 raise ValueError(name + ' must be true or false')
+        
         for name in ['dataDir', 'checkpointDir']:
             value = self.values[name]
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(name + ' must be a nonempty path')
 
-    def validatePositiveInteger(self, name):
+    def validatePositiveInteger(self, name):     
         value = self.values[name]
+        
         if type(value) is not int or value <= 0:
             raise ValueError(name + ' must be a positive integer')
 
@@ -146,7 +188,7 @@ class TrainingConfig:
         self.beta2 = self.values['beta2']
         self.device = self.values['device']
         self.useL2 = self.values['useL2']
-        self.initialization = self.values['initialization']
+        self.initialization = self.values['initialization']      
         # self.numLayers = self.values['numLayers']
         self.useBatchNorm = self.values['useBatchNorm']
         self.useGradientClip = self.values['useGradientClip']
@@ -191,12 +233,33 @@ class TrainingConfig:
             raise ValueError('seed must be an integer between 0 and 4294967295')
 
     def selectExperiments(self, experimentName = None):
+        ablation = self.settings['ablation']
         name = FULL_EXPERIMENT_NAME
-        if self.settings['ablation']['enabled']:
-            name = ABLATION_EXPERIMENT_NAME
+
+        if ablation['enabled']:
+            parts = [ABLATION_EXPERIMENT_NAME]
+
+            for field, enabled in ablation['experiments'].items():
+                if not enabled:
+
+                    # Remove the "use" prefix
+                    featureName = field.removeprefix('use')
+
+                    # Convert camel case to lowercase words with underscores
+                    featureName = re.sub(r'([A-Z]+)([A-Z][a-z])',
+                        r'\1_\2', featureName)
+                    
+                    featureName = re.sub(r'([a-z0-9])([A-Z])',
+                        r'\1_\2', featureName).lower()
+
+                    parts.append('no_' + featureName)
+
+            name = '_'.join(parts)
 
         if experimentName is not None and experimentName != name:
-            raise ValueError('Experiment name must match the current configuration: ' + name)
+            raise ValueError(
+                'Experiment name must match the current configuration: ' + name)
+
         return [name]
 
     def validateSettings(self, settings):
@@ -237,8 +300,8 @@ class LSTMConfig(TrainingConfig):
     def __init__(self):
         super().__init__()
         self.modelType = 'lstm'
-        self.defaults['hiddenSize'] = 64
-        self.defaults['numLayers'] = 1
+        self.defaults['hiddenSize'] = DEFAULT_LSTM_HIDDEN_SIZE
+        self.defaults['numLayers'] = DEFAULT_LSTM_NUM_LAYERS
 
     def validate(self):
         super().validate()
@@ -259,20 +322,22 @@ class TransformerConfig(TrainingConfig):
     def __init__(self):
         super().__init__()
         self.modelType = 'transformer'
-        self.defaults['numLayers'] = 2
-        self.defaults['modelSize'] = 64
-        self.defaults['numHeads'] = 4
-        self.defaults['feedforwardSize'] = 128
+        self.defaults['numLayers'] = DEFAULT_TRANSFORMER_NUM_LAYERS
+        self.defaults['modelSize'] = DEFAULT_TRANSFORMER_MODEL_SIZE
+        self.defaults['numHeads'] = DEFAULT_TRANSFORMER_NUM_HEADS
+        self.defaults['feedforwardSize'] = DEFAULT_TRANSFORMER_FEEDFORWARD_SIZE
 
     def validate(self):
         super().validate()
         for name in ['modelSize', 'numHeads', 'feedforwardSize']:
             self.validatePositiveInteger(name)
+
         if self.values['modelSize'] % self.values['numHeads'] != 0:
             raise ValueError('modelSize must be divisible by numHeads')
 
     def assignValues(self):
         super().assignValues()
+        self.numLayers = self.values['numLayers']
         self.modelSize = self.values['modelSize']
         self.numHeads = self.values['numHeads']
         self.feedforwardSize = self.values['feedforwardSize']
