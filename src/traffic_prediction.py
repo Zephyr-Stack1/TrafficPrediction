@@ -13,6 +13,7 @@ from traffic_training import ProcessedTrafficData
 
 
 TEST_SET_FEATURES_NPZ = 'test_features.npz'
+SUBMISSION_CSV_FILE_NAME = 'submission.csv'
 
 
 logger = get_logger(__name__)
@@ -204,10 +205,11 @@ class SubmissionWriter:
 
     def save(self, filePath):
         self.validate()
+
         filePath = Path(filePath)
         filePath.parent.mkdir(parents = True, exist_ok = True)
         
-        with open(filePath, 'x', encoding = 'utf-8', newline = '') as file:
+        with open(filePath, 'w', encoding = 'utf-8', newline = '') as file:
             writer = csv.writer(file)
             writer.writerow(['Id', 'Prediction'])
             writer.writerows(self.rows)
@@ -220,7 +222,7 @@ def main():
     projectDir = Path(__file__).resolve().parent.parent
 
     # Replace this path with the checkpoint to submit
-    checkpointPath = projectDir / 'checkpoints/lstm/full_seed_42_run_01.pt'
+    checkpointPath = projectDir / 'checkpoints/lstm/full_20261206_045100.pt'
     dataDir = projectDir / 'processed'
     templatePath = projectDir / 'data/test_test_features_submission.csv'
     submissionNumber = 1
@@ -229,13 +231,16 @@ def main():
         predictor = TrafficPredictor(checkpointPath, dataDir)
         predictions, sampleIds = predictor.run()
         modelType = predictor.trainer.config.modelType
-        fileName = modelType + '_' + str(submissionNumber) + '_submission.csv'
+
+        fileName = SUBMISSION_CSV_FILE_NAME
         outputPath = projectDir / 'submissions' / fileName
 
         writer = SubmissionWriter(templatePath)
         writer.build(predictions, sampleIds)
         writer.save(outputPath)
+        
         print('Submission saved: ' + str(outputPath))
+
     except Exception:
         logger.exception('Submission generation failed')
         raise
