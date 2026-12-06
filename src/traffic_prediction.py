@@ -12,7 +12,7 @@ from traffic_training import TrafficWindowDataset
 from traffic_training import ProcessedTrafficData
 
 
-TEST_SET_FEATURES_NPZ = 'TEST_SET_FEATURES.NPZ'
+TEST_SET_FEATURES_NPZ = 'test_features.npz'
 
 
 logger = get_logger(__name__)
