@@ -458,7 +458,7 @@ class Trainer:
             )[:, None, None]
 
             loss = self.lossFunction(prediction * scale, y * scale)
-            
+
             if not torch.isfinite(loss):
                 raise ValueError('Training loss is not finite')
 
@@ -640,7 +640,7 @@ class Trainer:
             #    epoch + 1, self.config.epochs, trainLoss,
             #    metrics['normalizedMSE'], metrics['MAE'], metrics['RMSE'], metrics['MAPE'])
             
-			logger.info(
+            logger.info(
                 'Epoch %s/%s: trainMAE=%.6f, MAE=%.6f, RMSE=%.6f, MAPE=%.4f%%',
                 epoch + 1, self.config.epochs, trainLoss,
                 metrics['MAE'], metrics['RMSE'], metrics['MAPE'])
