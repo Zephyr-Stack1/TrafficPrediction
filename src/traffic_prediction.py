@@ -226,20 +226,33 @@ def main():
     checkpointPath = projectDir / 'checkpoints/lstm/full_20261206_045100.pt'
     dataDir = projectDir / 'processed'
     templatePath = projectDir / SAMPLE_SUBMISSION_CSV_FILE
-    submissionNumber = 1
+    outputPath = projectDir / 'submissions' / SUBMISSION_CSV_FILE
 
     try:
+        logger.info('Prediction script: %s', Path(__file__).resolve())
+        logger.info('Submission template: %s', templatePath)
+        logger.info('Submission output: %s', outputPath)
+
+        # Check required files before running model prediction
+        if not templatePath.is_file():
+            raise FileNotFoundError(
+                'Submission template not found: ' + str(templatePath)
+                + '. Copy the original data/sample_submission.csv from the project repository here.'
+            )
+
+        for filePath in [checkpointPath,
+                         dataDir / TEST_SET_FEATURES_NPZ,
+                         dataDir / 'norm_params.npz']:
+            if not filePath.is_file():
+                raise FileNotFoundError('Required file not found: ' + str(filePath))
+
         predictor = TrafficPredictor(checkpointPath, dataDir)
         predictions, sampleIds = predictor.run()
-        modelType = predictor.trainer.config.modelType
-
-        fileName = SUBMISSION_CSV_FILE
-        outputPath = projectDir / 'submissions' / fileName
 
         writer = SubmissionWriter(templatePath)
         writer.build(predictions, sampleIds)
         writer.save(outputPath)
-        
+
         print('Submission saved: ' + str(outputPath))
 
     except Exception:
