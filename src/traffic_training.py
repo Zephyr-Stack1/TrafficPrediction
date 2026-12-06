@@ -366,7 +366,8 @@ class Trainer:
 
         self.model = self.createModel(self.inputSize, self.history, self.horizon)
         self.model.to(self.device)
-        self.lossFunction = nn.MSELoss()
+        #self.lossFunction = nn.MSELoss()
+        self.lossFunction = nn.L1Loss()
 
         weights = []
         otherParameters = []
@@ -449,7 +450,15 @@ class Trainer:
             self.optimizer.zero_grad()
             prediction = self.model(x)
 
-            loss = self.lossFunction(prediction, y)
+            #loss = self.lossFunction(prediction, y)
+            scale = torch.as_tensor(
+                self.std[batch['sensorIndex']],
+                dtype = prediction.dtype,
+                device = self.device
+            )[:, None, None]
+
+            loss = self.lossFunction(prediction * scale, y * scale)
+            
             if not torch.isfinite(loss):
                 raise ValueError('Training loss is not finite')
 
@@ -464,7 +473,7 @@ class Trainer:
             # update the model parameters based on the gradients
             self.optimizer.step()
 
-            # Accumulate the sum of squared errors
+            # Accumulate the sum of absolute errors
             totalLoss += loss.item() * y.numel()
 
             # Accumulate the number of target values
@@ -478,7 +487,7 @@ class Trainer:
     def validate(self):
         self.model.eval()
 
-        squaredError = 0.0
+        #squaredError = 0.0
         originalSquaredError = 0.0
         absoluteError = 0.0
         percentageError = 0.0
@@ -502,7 +511,7 @@ class Trainer:
                 error = prediction.astype(np.float64) - target
 
                 # MSE in normalized units
-                squaredError += float(np.square(error).sum())
+                #squaredError += float(np.square(error).sum())
 
                 sensors = batch['sensorIndex']
                 scale = self.std[sensors, None, None].astype(np.float64)
@@ -530,7 +539,7 @@ class Trainer:
             raise ValueError('No validation targets meet the MAPE threshold')
 
         metrics = {
-            'normalizedMSE': squaredError / totalValues,
+            #'normalizedMSE': squaredError / totalValues,
             'MAE': absoluteError / totalValues,
             'RMSE': float(np.sqrt(originalSquaredError / totalValues)),
             'MAPE': percentageError / percentageValues * 100.0
@@ -617,19 +626,25 @@ class Trainer:
         
             record = {
                 'epoch': epoch + 1,
-                'trainMSE': trainLoss,
-                'MSE': metrics['normalizedMSE'],
+				'trainMAE': trainLoss,
+                #'trainMSE': trainLoss,
+                #'MSE': metrics['normalizedMSE'],
                 'MAE': metrics['MAE'],
                 'RMSE': metrics['RMSE'],
                 'MAPE': metrics['MAPE']}
             
             records.append(record)
         
-            logger.info(
-                'Epoch %s/%s: trainMSE=%.6f, MSE=%.6f, MAE=%.6f, RMSE=%.6f, MAPE=%.4f%%',
-                epoch + 1, self.config.epochs, trainLoss,
-                metrics['normalizedMSE'], metrics['MAE'], metrics['RMSE'], metrics['MAPE'])
+            #logger.info(
+            #    'Epoch %s/%s: trainMSE=%.6f, MSE=%.6f, MAE=%.6f, RMSE=%.6f, MAPE=%.4f%%',
+            #    epoch + 1, self.config.epochs, trainLoss,
+            #    metrics['normalizedMSE'], metrics['MAE'], metrics['RMSE'], metrics['MAPE'])
             
+			logger.info(
+                'Epoch %s/%s: trainMAE=%.6f, MAE=%.6f, RMSE=%.6f, MAPE=%.4f%%',
+                epoch + 1, self.config.epochs, trainLoss,
+                metrics['MAE'], metrics['RMSE'], metrics['MAPE'])
+			
             if metrics['MAE'] < bestLoss:
                 bestLoss = metrics['MAE']
                 self.saveCheckpoint(epoch + 1, metrics)

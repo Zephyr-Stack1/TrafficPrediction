@@ -8,7 +8,7 @@ from log_config import get_logger
 
 logger = get_logger(__name__)
 
-DEFAULT_SEED = 42
+DEFAULT_SEED = 7
 DEFAULT_EPOCHS = 20
 DEFAULT_BETA1 = 0.9
 DEFAULT_BETA2 = 0.999
@@ -113,7 +113,7 @@ class TrainingConfig:
         values['experimentName'] = experimentName
         values['seed'] = seed
         self.values = values
-        
+
         self.validate()
         self.assignValues()
 
