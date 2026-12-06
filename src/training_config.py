@@ -103,6 +103,7 @@ class TrainingConfig:
         for source in [settings['parameters'], overrides]:
             if not isinstance(source, dict):
                 raise ValueError('Parameters must be a JSON object')
+            
             for name in source:
                 if name not in self.defaults:
                     raise ValueError('Unknown configuration field: ' + name)
@@ -112,6 +113,7 @@ class TrainingConfig:
         values['experimentName'] = experimentName
         values['seed'] = seed
         self.values = values
+        
         self.validate()
         self.assignValues()
 

@@ -415,8 +415,7 @@ class Trainer:
             raise ValueError('Training gradient is not finite')
 
         # Print the first batch, periodic batches, and the last batch
-        if (batchIndex == 0
-                or (batchIndex + 1) % logInterval == 0
+        if (batchIndex == 0 or (batchIndex + 1) % logInterval == 0
                 or batchIndex == batchCount - 1):
 
             clipping = (
@@ -477,39 +476,70 @@ class Trainer:
         return totalLoss / totalValues
 
     def validate(self):
-        # Set the model to evaluation mode, which disables dropout and batch normalization
         self.model.eval()
+
         squaredError = 0.0
         originalSquaredError = 0.0
         absoluteError = 0.0
+        percentageError = 0.0
+
         totalValues = 0
+        percentageValues = 0
+
+        # Exclude targets below 1 mph from MAPE
+        mapeEpsilon = 1.0
+
         count = self.dataset.getBatchCount('validation', self.config.batchSize)
 
         with torch.no_grad():
             for batchIndex in range(count):
-                
+        
                 batch = self.dataset.getBatch('validation', batchIndex, self.config.batchSize)
+
+
                 prediction = self.model(self.getInput(batch)).cpu().numpy()
-                error = prediction.astype(np.float64) - batch['y']
+                target = batch['y'].astype(np.float64)
+                error = prediction.astype(np.float64) - target
+
+                # MSE in normalized units
                 squaredError += float(np.square(error).sum())
-                scale = self.std[batch['sensorIndex']][:, None, None]
+
+                sensors = batch['sensorIndex']
+                scale = self.std[sensors, None, None].astype(np.float64)
+                mean = self.mean[sensors, None, None].astype(np.float64)
+
+                # Convert errors and targets back to mph
                 originalError = error * scale
+                originalTarget = target * scale + mean
+
                 absoluteError += float(np.abs(originalError).sum())
                 originalSquaredError += float(np.square(originalError).sum())
                 totalValues += error.size
 
+                # MAPE uses only targets whose absolute value is at least 1 mph
+                mask = np.abs(originalTarget) >= mapeEpsilon
+
+                percentageError += float(
+                    np.abs(originalError[mask] / originalTarget[mask]).sum())
+                percentageValues += int(np.count_nonzero(mask))
+
         if totalValues == 0:
             raise ValueError('No valid validation data')
-        
+
+        if percentageValues == 0:
+            raise ValueError('No validation targets meet the MAPE threshold')
+
         metrics = {
             'normalizedMSE': squaredError / totalValues,
             'MAE': absoluteError / totalValues,
-            'RMSE': float(np.sqrt(originalSquaredError / totalValues))}
-        
+            'RMSE': float(np.sqrt(originalSquaredError / totalValues)),
+            'MAPE': percentageError / percentageValues * 100.0
+        }
+
         for value in metrics.values():
             if not np.isfinite(value):
                 raise ValueError('Validation metrics are not finite')
-        
+
         return metrics
 
     def saveCheckpoint(self, epoch, metrics):
@@ -577,6 +607,7 @@ class Trainer:
     def train(self):
         self.config.save(self.configPath)
         logger.info('Training started: epochs = %s, batchSize = %s', self.config.epochs, self.config.batchSize)
+
         bestLoss = float('inf')
         records = []
         
@@ -587,16 +618,17 @@ class Trainer:
             record = {
                 'epoch': epoch + 1,
                 'trainMSE': trainLoss,
-                'validationMSE': metrics['normalizedMSE'],
+                'MSE': metrics['normalizedMSE'],
                 'MAE': metrics['MAE'],
-                'RMSE': metrics['RMSE']}
+                'RMSE': metrics['RMSE'],
+                'MAPE': metrics['MAPE']}
             
             records.append(record)
         
             logger.info(
-                'Epoch %s/%s: trainMSE=%.6f, validationMSE=%.6f, MAE=%.6f, RMSE=%.6f',
+                'Epoch %s/%s: trainMSE=%.6f, MSE=%.6f, MAE=%.6f, RMSE=%.6f, MAPE=%.4f%%',
                 epoch + 1, self.config.epochs, trainLoss,
-                metrics['normalizedMSE'], metrics['MAE'], metrics['RMSE'])
+                metrics['normalizedMSE'], metrics['MAE'], metrics['RMSE'], metrics['MAPE'])
             
             if metrics['MAE'] < bestLoss:
                 bestLoss = metrics['MAE']
@@ -849,19 +881,24 @@ class Trainer:
             trainer = Trainer(config, self.projectDir)
             paths = trainer.preparePaths(runName)
             outputPaths = set()
+
             for path in paths:
                 resolved = path.resolve()
                 if resolved in outputPaths:
                     raise ValueError('Output paths must be different: ' + str(path))
+            
                 if path.exists():
                     raise FileExistsError('Output already exists; choose another runName: ' + str(path))
                 outputPaths.add(resolved)
+
             logger.info('Training runs: %s', 1)
+        
         except Exception:
             logger.exception('Training setup failed')
             raise
 
         trainer.runExperiment()
+
         return [trainer.checkpointPath]
 
     def runExperiment(self):          
