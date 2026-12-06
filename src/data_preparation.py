@@ -70,8 +70,7 @@ class TrafficNpzLoader:
                 raw['valid_mask'],
                 raw['timestamps'],
                 raw['sensor_ids'],
-                raw['sample_id'],
-            )
+                raw['sample_id'])
 
         return data
 
@@ -481,7 +480,7 @@ class TrafficDataPreparer:
             sensor_ids = normalizer.sensorIds,
             method = np.array(NORMALIZE_METHOD))
 
-
+'''
 def main():
     dataDir = 'data'
     outputDir = 'processed'
@@ -500,7 +499,46 @@ def main():
 
     print('Prepared files saved to:', outputDir)
     logger.info("Data preparation ended")
+'''
 
+def prepareData(outputDir = 'processed'):
+
+    projectDir = Path(__file__).resolve().parent.parent
+    dataDir = projectDir / 'data'
+    outputDir = Path(outputDir).expanduser()
+    
+    if not outputDir.is_absolute():
+        outputDir = projectDir / outputDir
+    outputDir = outputDir.resolve()
+
+    try:
+        if outputDir.exists() and not outputDir.is_dir():
+            raise NotADirectoryError('Output must be a directory: ' + str(outputDir))
+        for split in ['train', 'validation', 'test_features']:
+            filePath = dataDir / (split + '.npz')
+            if not filePath.is_file():
+                raise FileNotFoundError('Required file not found: ' + str(filePath))
+
+        logger.info('Data preparation started')
+    
+        loader = TrafficNpzLoader(dataDir)
+        cleaner = TrafficCleaner(MAX_SPEED_CHECK)
+        normalizer = TrafficZScoreNormalizer()
+        featureBuilder = TrafficTimeFeatureBuilder()
+        preparer = TrafficDataPreparer(loader, cleaner, normalizer, featureBuilder)
+
+        splits = preparer.prepare()
+        preparer.saveTrafficData(splits, normalizer, outputDir)
+    
+        logger.info('Prepared files saved to: %s', outputDir)
+    
+        return outputDir
+    except Exception:
+        logger.exception('Data preparation failed')
+        raise
+
+def main():
+    prepareData()
 
 if __name__ == '__main__':
     main()

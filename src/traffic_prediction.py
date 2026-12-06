@@ -219,6 +219,7 @@ class SubmissionWriter:
         return filePath
 
 
+'''
 def main():
     projectDir = Path(__file__).resolve().parent.parent
 
@@ -258,7 +259,48 @@ def main():
     except Exception:
         logger.exception('Submission generation failed')
         raise
+'''
 
+def predictTraffic(checkpointPath, outputDir = './submission'):
+    projectDir = Path(__file__).resolve().parent.parent
+
+    checkpointPath = projectDir / Path(checkpointPath).expanduser()
+    dataDir = projectDir / 'processed'
+    templatePath = projectDir / SAMPLE_SUBMISSION_CSV_FILE
+    outputPath = projectDir / Path(outputDir).expanduser() / SUBMISSION_CSV_FILE
+
+    try:
+        logger.info('Prediction script: %s', Path(__file__).resolve())
+        logger.info('Submission template: %s', templatePath)
+        logger.info('Submission output: %s', outputPath)
+
+        # Check required files before running model prediction
+        if not templatePath.is_file():
+            raise FileNotFoundError(
+                'Submission template not found: ' + str(templatePath)
+                + '. Copy the original data/sample_submission.csv from the project repository here.'
+            )
+
+        for filePath in [dataDir / TEST_SET_FEATURES_NPZ,
+                         dataDir / 'norm_params.npz']:
+            if not filePath.is_file():
+                raise FileNotFoundError('Required file not found: ' + str(filePath))
+
+        predictor = TrafficPredictor(checkpointPath, dataDir)
+        predictions, sampleIds = predictor.run()
+
+        writer = SubmissionWriter(templatePath)
+        writer.build(predictions, sampleIds)
+        outputPath = writer.save(outputPath)
+
+        print('Submission saved: ' + str(outputPath))
+        return outputPath
+    except Exception:
+        logger.exception('Submission generation failed')
+        raise
+
+def main():
+    predictTraffic('checkpoints/lstm/full_20261206_045100.pt')
 
 if __name__ == '__main__':
     main()

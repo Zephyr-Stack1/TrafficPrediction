@@ -998,6 +998,10 @@ class Trainer:
             raise ValueError('Unknown saved model type')
         
         config.restore(checkpoint['config'])
+        #configPath = Path(filePath).with_suffix('.json')
+        #with open(configPath, 'r', encoding='utf-8') as file:
+        #    config.restore(json.load(file))
+
         if checkpoint['inputSize'] != 1 + len(config.getTimeFeatureIndices()):
             raise ValueError('Saved input size differs from saved feature settings')
         
@@ -1035,6 +1039,7 @@ class Trainer:
         return self.model
 
 
+'''
 def main():
     projectDir = Path(__file__).resolve().parent.parent
     
@@ -1046,7 +1051,55 @@ def main():
     
     trainer = Trainer(config)
     trainer.run()
+'''
 
+def trainModel(configPath, outputDir = 'checkpoints'):
+    
+    projectDir = Path(__file__).resolve().parent.parent
+    configPath = Path(configPath).expanduser()
+
+    if not configPath.is_absolute():
+        configPath = projectDir / configPath 
+    outputDir = Path(outputDir).expanduser()
+    
+    if not outputDir.is_absolute():
+        outputDir = projectDir / outputDir 
+    outputDir = outputDir.resolve()
+
+    try:
+        if outputDir.exists() and not outputDir.is_dir():
+            raise NotADirectoryError('Output must be a directory: ' + str(outputDir))
+        
+        with open(configPath, 'r', encoding = 'utf-8') as file:
+            settings = json.load(file)
+        
+        if not isinstance(settings, dict):
+            raise ValueError('Configuration must be a JSON object')
+
+        modelType = settings.get('modelType')
+        if modelType == 'lstm':
+            config = LSTMConfig()
+        elif modelType == 'transformer':
+            config = TransformerConfig()
+        else:
+            raise ValueError('Unknown model type: ' + str(modelType))
+
+        config.load(configPath)
+
+        # Update settings too, because Trainer.run creates a new experiment
+        config.settings['parameters']['checkpointDir'] = str(outputDir)
+        config.applyExperiment(config.experimentName, config.seed)
+
+        trainer = Trainer(config, projectDir)
+        
+        return trainer.run()
+    
+    except Exception:
+        logger.exception('Training failed')
+        raise
+
+def main():
+    trainModel('config/transformer.json', 'checkpoints')
 
 if __name__ == '__main__':
     main()
