@@ -13,7 +13,8 @@ from traffic_training import ProcessedTrafficData
 
 
 TEST_SET_FEATURES_NPZ = 'test_features.npz'
-SUBMISSION_CSV_FILE_NAME = 'submission.csv'
+SUBMISSION_CSV_FILE = 'submission.csv'
+SAMPLE_SUBMISSION_CSV_FILE = 'data/sample_submission.csv'
 
 
 logger = get_logger(__name__)
@@ -224,7 +225,7 @@ def main():
     # Replace this path with the checkpoint to submit
     checkpointPath = projectDir / 'checkpoints/lstm/full_20261206_045100.pt'
     dataDir = projectDir / 'processed'
-    templatePath = projectDir / 'data/test_test_features_submission.csv'
+    templatePath = projectDir / SAMPLE_SUBMISSION_CSV_FILE
     submissionNumber = 1
 
     try:
@@ -232,7 +233,7 @@ def main():
         predictions, sampleIds = predictor.run()
         modelType = predictor.trainer.config.modelType
 
-        fileName = SUBMISSION_CSV_FILE_NAME
+        fileName = SUBMISSION_CSV_FILE
         outputPath = projectDir / 'submissions' / fileName
 
         writer = SubmissionWriter(templatePath)
