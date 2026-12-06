@@ -643,28 +643,74 @@ class Trainer:
         
         return metrics
 
-    def predict(self):
-        logger.info('Test prediction started')
+    def predict(self, save = True, batchSize = None):
+        if self.model is None or self.dataset is None:
+            raise RuntimeError('Load the model and test data before prediction')
         
+        if 'test_features' not in self.dataset.splits:
+            raise ValueError('Test data is not prepared')
+
+        if batchSize is None:
+            batchSize = self.config.batchSize
+        
+        if type(batchSize) is not int or batchSize <= 0:
+            raise ValueError('batchSize must be a positive integer')
+
+        if save and not hasattr(self, 'predictionPath'):
+            raise RuntimeError('Prepare predictionPath before saving predictions')
+
         self.model.eval()
-        data = self.dataset.splits['test_features']
-        shape = (data.normalizedX.shape[0], self.model.horizon, data.normalizedX.shape[2])
-        predictions = np.full(shape, np.nan, dtype = np.float32)
-        count = self.dataset.getBatchCount('test_features', self.config.batchSize)
         
+        data = self.dataset.splits['test_features']
+        
+        shape = (
+            data.normalizedX.shape[0],
+            self.model.horizon,
+            data.normalizedX.shape[2])
+        
+        predictions = np.full(shape, np.nan, dtype = np.float32)
+        count = self.dataset.getBatchCount('test_features', batchSize)
+        
+        logger.info(
+            'Prediction started: batches=%s, device=%s',
+            count, self.device)
+
         with torch.no_grad():
             for batchIndex in range(count):
-                batch = self.dataset.getBatch('test_features', batchIndex, self.config.batchSize)
-                normalized = self.model(self.getInput(batch)).cpu().numpy()[:, :, 0]
+                batch = self.dataset.getBatch(
+                    'test_features', batchIndex, batchSize
+                )
+                normalized = self.model(self.getInput(batch)).cpu().numpy()
+
                 rows = batch['sampleIndex']
                 sensors = batch['sensorIndex']
-                values = normalized * self.std[sensors, None] + self.mean[sensors, None]
-        
+
+                if normalized.shape != (len(rows), self.model.horizon, 1):
+                    raise ValueError('Model predictions have the wrong shape')
+
+                # Convert normalized predictions back to original speeds
+                values = (
+                    normalized[:, :, 0] * self.std[sensors, None]
+                    + self.mean[sensors, None]
+                )
+
                 if not np.isfinite(values).all():
                     raise ValueError('Predictions contain NaN or infinity')
-        
+
                 predictions[rows, :, sensors] = values
-        
+
+                if (batchIndex + 1) % 100 == 0 or batchIndex + 1 == count:
+                    logger.info(
+                        'Prediction progress: %s/%s batches',
+                        batchIndex + 1, count
+                    )
+
+        logger.info('Prediction finished: shape=%s', predictions.shape)
+
+        # Return the array directly when saving is disabled
+        if not save:
+            return predictions
+
         filePath = self.predictionPath
         np.savez_compressed(
             filePath,
@@ -673,7 +719,7 @@ class Trainer:
             timestamps = data.timestamps,
             sensor_ids = data.sensorIds,
             sample_id = data.sampleId)
-        
+
         logger.info('Predictions saved: %s', filePath)
         
         return filePath
