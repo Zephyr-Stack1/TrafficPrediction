@@ -30,6 +30,7 @@ DEFAULT_TRANSFORMER_FEEDFORWARD_SIZE = 128
 
 PROCESSED_DATA_DIR = 'processed'
 CHECKPOINT_DIR = 'checkpoints'
+SENSOR_METADATA_PATH = 'data/sensor_metadata.csv'
 
 FULL_EXPERIMENT_NAME = "full"
 ABLATION_EXPERIMENT_NAME = "ablation"
@@ -57,6 +58,8 @@ class TrainingConfig:
             'useWeekend': True,
             'useSensorIdentity': True,
             'sensorEmbeddingSize': DEFAULT_SENSOR_EMBEDDING_SIZE,
+            'useSpatialFeatures': True,
+            'sensorMetadataPath': SENSOR_METADATA_PATH,
             'useDropout': True,
             'dropout': DEFAULT_DROPOUT,
             'useBatchNorm': False,
@@ -166,11 +169,12 @@ class TrainingConfig:
         self.validateSeed(self.values['seed'])
         
         for name in ['useTimeOfDay', 'useWeekend', 'useBatchNorm',
-                     'useDropout', 'useL2', 'useGradientClip', 'useSensorIdentity']:
+                     'useDropout', 'useL2', 'useGradientClip', 'useSensorIdentity',
+                     'useSpatialFeatures']:
             if type(self.values[name]) is not bool:
                 raise ValueError(name + ' must be true or false')
         
-        for name in ['dataDir', 'checkpointDir']:
+        for name in ['dataDir', 'checkpointDir', 'sensorMetadataPath']:
             value = self.values[name]
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(name + ' must be a nonempty path')
@@ -201,6 +205,7 @@ class TrainingConfig:
         self.useTimeOfDay = self.values['useTimeOfDay']
         self.useWeekend = self.values['useWeekend']
         self.useSensorIdentity = self.values['useSensorIdentity']
+        self.useSpatialFeatures = self.values['useSpatialFeatures']
 
         if self.useL2:
             self.l2 = self.values['l2']
@@ -221,6 +226,11 @@ class TrainingConfig:
             self.sensorEmbeddingSize = self.values['sensorEmbeddingSize']
         else:
             self.sensorEmbeddingSize = 0
+
+        if self.useSpatialFeatures:
+            self.sensorMetadataPath = self.values['sensorMetadataPath']
+        else:
+            self.sensorMetadataPath = None
 
     # According to the configuration, return the indices of the time features
     def getTimeFeatureIndices(self):
@@ -295,10 +305,11 @@ class TrainingConfig:
 
         experiments = ablation['experiments']
         fields = {'useTimeOfDay', 'useWeekend', 'useDropout',
-                  'useL2', 'useGradientClip', 'useSensorIdentity'}
+                  'useL2', 'useGradientClip', 'useSensorIdentity', 'useSpatialFeatures'}
         if not isinstance(experiments, dict) or set(experiments) != fields:
             raise ValueError('experiments requires useTimeOfDay, useWeekend, '
-                             'useDropout, useL2, useGradientClip and useSensorIdentity')
+                             'useDropout, useL2, useGradientClip, useSensorIdentity and useSpatialFeatures')
+
         for name in fields:
             if type(experiments[name]) is not bool:
                 raise ValueError('experiments.' + name + ' must be true or false')

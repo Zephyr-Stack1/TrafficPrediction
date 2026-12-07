@@ -16,6 +16,7 @@
         "useWeekend": true,
         "sensorEmbeddingSize": 8,
         "dropout": 0.1,
+	"sensorMetadataPath": "data/sensor_metadata.csv",
         "useBatchNorm": false,
         "initialization": "xavier",
         "hiddenSize": 64,
@@ -27,6 +28,7 @@
             "useTimeOfDay": true,
             "useWeekend": true,
             "useSensorIdentity": true,
+            "useSpatialFeatures": true,
             "useDropout": true,
             "useL2": false,
             "useGradientClip": false

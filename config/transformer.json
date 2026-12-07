@@ -17,6 +17,7 @@
         "sensorEmbeddingSize": 8,
         "dropout": 0.1,
         "useBatchNorm": false,
+	"sensorMetadataPath": "data/sensor_metadata.csv",
         "initialization": "xavier",
         "modelSize": 64,
         "numHeads": 4,
@@ -29,6 +30,7 @@
             "useTimeOfDay": true,
             "useWeekend": true,
             "useSensorIdentity": true,
+            "useSpatialFeatures": true,
             "useDropout": true,
             "useL2": false,
             "useGradientClip": false

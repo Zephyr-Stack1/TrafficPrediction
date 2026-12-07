@@ -383,6 +383,9 @@ class Trainer:
         self.mean = None
         self.std = None
         self.sensorIds = None
+        self.spatialFeatures = None
+        self.spatialMean = None
+        self.spatialStd = None
         self.device = torch.device('cpu')
         self.optimizer = None
 
@@ -422,7 +425,7 @@ class Trainer:
 
     def getInput(self, batch):
         time = batch['features'].get(data_preparation.FEATURE_TIME)
-        x = self.buildInput(batch['x'], time)
+        x = self.buildInput(batch['x'], time, batch['sensorIndex'])
 
         return torch.from_numpy(x).to(self.device)
 
@@ -591,6 +594,15 @@ class Trainer:
         return metrics
 
     def saveCheckpoint(self, epoch, metrics):
+        spatialFeatures = None
+        spatialMean = None
+        spatialStd = None
+
+		if self.spatialFeatures is not None:
+    		spatialFeatures = torch.from_numpy(self.spatialFeatures)
+    		spatialMean = torch.from_numpy(self.spatialMean)
+    		spatialStd = torch.from_numpy(self.spatialStd)
+
         checkpoint = {
             'formatVersion': 2,
             'modelType': self.config.modelType,
@@ -608,6 +620,9 @@ class Trainer:
             'mean': torch.from_numpy(self.mean),
             'std': torch.from_numpy(self.std),
             'sensorIds': self.sensorIds.tolist(),
+            'spatialFeatures': spatialFeatures,
+            'spatialMean': spatialMean,
+            'spatialStd': spatialStd,
             'torchVersion': str(torch.__version__),
             'numpyVersion': np.__version__}
         
@@ -644,6 +659,14 @@ class Trainer:
         if not np.array_equal(checkpoint['std'].numpy(), self.std):
             raise ValueError('Checkpoint normalization standard deviation differs')
         
+        features, mean, std = self.readSpatialFeatures(
+            checkpoint, self.config, len(sensorIds))
+
+        if not all(np.array_equal(saved, current) for saved, current in [
+                (features, self.spatialFeatures),
+                (mean, self.spatialMean), (std, self.spatialStd)]):
+            raise ValueError('Checkpoint spatial features differ')
+
         self.model.load_state_dict(checkpoint['modelState'])
         
         self.model.eval()
@@ -788,7 +811,7 @@ class Trainer:
         
         raise ValueError('Unknown model type')
 
-    def buildInput(self, x, timeFeatures):
+    def buildInput(self, x, timeFeatures, sensorIndices = None):
         config = self.config
         indices = config.getTimeFeatureIndices()
 
@@ -804,6 +827,21 @@ class Trainer:
                 raise ValueError('Time features must be finite')
         
             x = np.concatenate([x, selected], axis = 2)
+
+        if config.sensorMetadataPath is not None:
+            if self.spatialFeatures is None:
+                raise ValueError('This model requires spatial features')
+
+            sensorIndices = np.asarray(sensorIndices)
+            if sensorIndices.shape != (x.shape[0],) or sensorIndices.dtype.kind not in 'iu':
+                raise ValueError('Sensor indices must contain one integer per sample')
+
+            if np.any(sensorIndices < 0) or np.any(sensorIndices >= len(self.spatialFeatures)):
+                raise ValueError('Sensor indices are outside the saved sensor order')
+
+            spatial = self.spatialFeatures[sensorIndices]
+            spatial = np.broadcast_to(spatial[:, None, :], (x.shape[0], x.shape[1], 2))
+            x = np.concatenate([x, spatial], axis = 2)
         
         return x
 
@@ -819,6 +857,14 @@ class Trainer:
         sensorCount = train.normalizedX.shape[2]
         indices = config.getTimeFeatureIndices()
         inputSize = 1 + len(indices)
+
+        if config.sensorMetadataPath is not None:
+            if self.spatialFeatures is None or self.spatialFeatures.shape != (sensorCount, 2):
+                raise ValueError('Spatial features must have shape [sensors, 2]')
+
+            if not np.isfinite(self.spatialFeatures).all():
+                raise ValueError('Spatial features must be finite')
+            inputSize += 2
 
         if mean.shape != (sensorCount,) or std.shape != (sensorCount,):
             raise ValueError('Normalization parameters have the wrong shape')
