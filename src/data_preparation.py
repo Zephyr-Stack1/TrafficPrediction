@@ -283,6 +283,7 @@ class TrafficZScoreNormalizer:
         self.std = None
         self.sensorIds = None
 
+    '''
     def fit(self, data: TrafficData):
 
         sensorCount = data.x.shape[2]
@@ -308,7 +309,32 @@ class TrafficZScoreNormalizer:
         self.mean = mean
         self.std = std
         self.sensorIds = data.sensorIds.copy()
+    '''
 
+    def fit(self, data: TrafficData):
+
+        sensorCount = data.x.shape[2]
+
+        # Extract all valid training speed values
+        rows, sensors = np.nonzero(data.validMask)
+        values = data.x[rows, :, sensors]
+
+        if values.size == 0 or not np.isfinite(values).all():
+            raise ValueError('No valid training data for normalization')
+
+        # Calculate global mean and standard deviation
+        globalMean = np.mean(values, dtype = np.float64)
+        globalStd = np.std(values, dtype = np.float64)
+
+        if globalStd < 0.00000001:
+            globalStd = 1.0
+
+        # Use the same normalization parameters for all sensors
+        self.mean = np.full(sensorCount, globalMean, dtype = np.float32)
+        self.std = np.full(sensorCount, globalStd, dtype = np.float32)
+
+        self.sensorIds = data.sensorIds.copy()
+        
     def transform(self, data: TrafficData) -> TrafficData:
 
         if self.mean is None or self.std is None:
