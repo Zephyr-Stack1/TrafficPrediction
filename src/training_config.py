@@ -17,6 +17,7 @@ DEFAULT_DROPOUT = 0.1
 DEFAULT_BATCH_SIZE = 256
 DEFAULT_GRADIENT_CLIP = 1.0
 DEFAULT_LEARNING_RATE = 0.001
+DEFAULT_SENSOR_EMBEDDING_SIZE = 8
 DEFAULT_INITIALIZATION = 'xavier'
 
 DEFAULT_LSTM_HIDDEN_SIZE = 64
@@ -54,6 +55,8 @@ class TrainingConfig:
             'device': 'auto',
             'useTimeOfDay': True,
             'useWeekend': True,
+            'useSensorIdentity': True,
+            'sensorEmbeddingSize': DEFAULT_SENSOR_EMBEDDING_SIZE,
             'useDropout': True,
             'dropout': DEFAULT_DROPOUT,
             'useBatchNorm': False,
@@ -142,7 +145,7 @@ class TrainingConfig:
             raise ValueError('initialization must be default or xavier')
         
         # for name in ['batchSize', 'epochs', 'numLayers']:
-        for name in ['batchSize', 'epochs']:
+        for name in ['batchSize', 'epochs', 'sensorEmbeddingSize']:
             self.validatePositiveInteger(name)
         
         for name in ['learningRate', 'beta1', 'beta2', 'l2', 'gradientClip', 'dropout']:
@@ -163,7 +166,7 @@ class TrainingConfig:
         self.validateSeed(self.values['seed'])
         
         for name in ['useTimeOfDay', 'useWeekend', 'useBatchNorm',
-                     'useDropout', 'useL2', 'useGradientClip']:
+                     'useDropout', 'useL2', 'useGradientClip', 'useSensorIdentity']:
             if type(self.values[name]) is not bool:
                 raise ValueError(name + ' must be true or false')
         
@@ -197,6 +200,7 @@ class TrainingConfig:
         self.useDropout = self.values['useDropout']
         self.useTimeOfDay = self.values['useTimeOfDay']
         self.useWeekend = self.values['useWeekend']
+        self.useSensorIdentity = self.values['useSensorIdentity']
 
         if self.useL2:
             self.l2 = self.values['l2']
@@ -212,6 +216,11 @@ class TrainingConfig:
             self.dropout = self.values['dropout']
         else:
             self.dropout = 0.0
+
+        if self.useSensorIdentity:
+            self.sensorEmbeddingSize = self.values['sensorEmbeddingSize']
+        else:
+            self.sensorEmbeddingSize = 0
 
     # According to the configuration, return the indices of the time features
     def getTimeFeatureIndices(self):
@@ -286,10 +295,10 @@ class TrainingConfig:
 
         experiments = ablation['experiments']
         fields = {'useTimeOfDay', 'useWeekend', 'useDropout',
-                  'useL2', 'useGradientClip'}
+                  'useL2', 'useGradientClip', 'useSensorIdentity'}
         if not isinstance(experiments, dict) or set(experiments) != fields:
             raise ValueError('experiments requires useTimeOfDay, useWeekend, '
-                             'useDropout, useL2 and useGradientClip')
+                             'useDropout, useL2, useGradientClip and useSensorIdentity')
         for name in fields:
             if type(experiments[name]) is not bool:
                 raise ValueError('experiments.' + name + ' must be true or false')

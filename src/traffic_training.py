@@ -192,11 +192,18 @@ class ProcessedTrafficData:
 
 class TrafficLSTM(nn.Module):
 
-    def __init__(self, config, inputSize, history, horizon):
+    def __init__(self, config, inputSize, history, horizon, sensorCount):
         super().__init__()
         self.inputSize = inputSize
         self.history = history
         self.horizon = horizon
+
+        self.sensorEmbedding = None
+        if config.sensorEmbeddingSize > 0:
+            self.sensorEmbedding = nn.Embedding(
+                num_embeddings = sensorCount,
+                embedding_dim = config.sensorEmbeddingSize)
+            inputSize += config.sensorEmbeddingSize
 
         self.lstm = nn.LSTM(
             input_size = inputSize,
@@ -233,7 +240,16 @@ class TrafficLSTM(nn.Module):
         nn.init.xavier_uniform_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
-    def forward(self, x):
+    def forward(self, x, sensorIndex = None):
+        if self.sensorEmbedding is not None:
+            if sensorIndex is None:
+                raise ValueError('Sensor indices are required')
+
+            # Expand the sensor embedding across all historical time steps
+            embedding = self.sensorEmbedding(sensorIndex).unsqueeze(1)
+            embedding = embedding.expand(-1, x.shape[1], -1)
+            x = torch.cat([x, embedding], dim = 2)
+
         sequence, state = self.lstm(x)
         hidden = sequence[:, -1, :]
         hidden = self.normalizeHidden(hidden)
@@ -264,11 +280,18 @@ class TrafficLSTM(nn.Module):
 
 class TrafficTransformer(nn.Module):
 
-    def __init__(self, config, inputSize, history, horizon):
+    def __init__(self, config, inputSize, history, horizon, sensorCount):
         super().__init__()
         self.inputSize = inputSize
         self.history = history
         self.horizon = horizon
+
+        self.sensorEmbedding = None
+        if config.sensorEmbeddingSize > 0:
+            self.sensorEmbedding = nn.Embedding(
+                num_embeddings = sensorCount,
+                embedding_dim = config.sensorEmbeddingSize)
+            inputSize += config.sensorEmbeddingSize
         self.inputProjection = nn.Linear(inputSize, config.modelSize)
         self.positionEmbedding = nn.Embedding(history, config.modelSize)
         self.layers = nn.ModuleList()
@@ -300,7 +323,16 @@ class TrafficTransformer(nn.Module):
             elif 'bias' in name:
                 nn.init.zeros_(parameter)
 
-    def forward(self, x):
+    def forward(self, x, sensorIndex = None):
+        if self.sensorEmbedding is not None:
+            if sensorIndex is None:
+                raise ValueError('Sensor indices are required')
+
+            # Expand the sensor embedding across all historical time steps
+            embedding = self.sensorEmbedding(sensorIndex).unsqueeze(1)
+            embedding = embedding.expand(-1, x.shape[1], -1)
+            x = torch.cat([x, embedding], dim = 2)
+
         positions = torch.arange(x.shape[1], device = x.device)
         sequence = self.inputProjection(x)
         sequence = sequence + self.positionEmbedding(positions).unsqueeze(0)
@@ -364,7 +396,8 @@ class Trainer:
         
         self.device = torch.device(device)
 
-        self.model = self.createModel(self.inputSize, self.history, self.horizon)
+        self.model = self.createModel(
+            self.inputSize, self.history, self.horizon, len(self.sensorIds))
         self.model.to(self.device)
         #self.lossFunction = nn.MSELoss()
         self.lossFunction = nn.L1Loss()
@@ -392,6 +425,13 @@ class Trainer:
         x = self.buildInput(batch['x'], time)
 
         return torch.from_numpy(x).to(self.device)
+
+    def forwardBatch(self, batch):
+        x = self.getInput(batch)
+        sensorIndex = torch.as_tensor(
+            batch['sensorIndex'], dtype = torch.long, device = self.device)
+
+        return self.model(x, sensorIndex)
 
     def logGradients(self, epoch, batchIndex, batchCount, loss,
                     logInterval = 500):
@@ -443,12 +483,11 @@ class Trainer:
         for batchIndex in range(count):
             batch = self.dataset.getBatch('train', batchIndex, self.config.batchSize)
             
-            x = self.getInput(batch)
             y = torch.from_numpy(batch['y']).to(self.device)
 
             # zero the gradients before the backward pass
             self.optimizer.zero_grad()
-            prediction = self.model(x)
+            prediction = self.forwardBatch(batch)
 
             #loss = self.lossFunction(prediction, y)
             scale = torch.as_tensor(
@@ -506,7 +545,7 @@ class Trainer:
                 batch = self.dataset.getBatch('validation', batchIndex, self.config.batchSize)
 
 
-                prediction = self.model(self.getInput(batch)).cpu().numpy()
+                prediction = self.forwardBatch(batch).cpu().numpy()
                 target = batch['y'].astype(np.float64)
                 error = prediction.astype(np.float64) - target
 
@@ -626,7 +665,7 @@ class Trainer:
         
             record = {
                 'epoch': epoch + 1,
-				'trainMAE': trainLoss,
+                'trainMAE': trainLoss,
                 #'trainMSE': trainLoss,
                 #'MSE': metrics['normalizedMSE'],
                 'MAE': metrics['MAE'],
@@ -695,7 +734,7 @@ class Trainer:
                 batch = self.dataset.getBatch(
                     'test_features', batchIndex, batchSize
                 )
-                normalized = self.model(self.getInput(batch)).cpu().numpy()
+                normalized = self.forwardBatch(batch).cpu().numpy()
 
                 rows = batch['sampleIndex']
                 sensors = batch['sensorIndex']
@@ -739,13 +778,13 @@ class Trainer:
         
         return filePath
 
-    def createModel(self, inputSize, history, horizon):
+    def createModel(self, inputSize, history, horizon, sensorCount):
         config = self.config
         if config.modelType == 'lstm':
-            return TrafficLSTM(config, inputSize, history, horizon)
+            return TrafficLSTM(config, inputSize, history, horizon, sensorCount)
         
         if config.modelType == 'transformer':
-            return TrafficTransformer(config, inputSize, history, horizon)
+            return TrafficTransformer(config, inputSize, history, horizon, sensorCount)
         
         raise ValueError('Unknown model type')
 
@@ -871,8 +910,11 @@ class Trainer:
         device = next(model.parameters()).device
         model.eval()
         
+        sensorIndex = torch.as_tensor(
+            sensorIndices, dtype = torch.long, device = device)
         with torch.no_grad():
-            prediction = model(torch.from_numpy(inputs).to(device)).cpu().numpy()
+            prediction = model(
+                torch.from_numpy(inputs).to(device), sensorIndex).cpu().numpy()
         
         prediction = prediction * std + mean
         
@@ -1038,7 +1080,8 @@ class Trainer:
         self.horizon = checkpoint['horizon']
         self.device = torch.device(device)
         
-        self.model = self.createModel(self.inputSize, self.history, self.horizon)
+        self.model = self.createModel(
+            self.inputSize, self.history, self.horizon, sensorCount)
         self.model.load_state_dict(checkpoint['modelState'])
         self.model.to(self.device)
 

@@ -14,6 +14,7 @@
         "device": "auto",
         "useTimeOfDay": true,
         "useWeekend": true,
+        "sensorEmbeddingSize": 8,
         "dropout": 0.1,
         "useBatchNorm": false,
         "initialization": "xavier",
@@ -25,6 +26,7 @@
         "experiments": {
             "useTimeOfDay": true,
             "useWeekend": true,
+            "useSensorIdentity": true,
             "useDropout": true,
             "useL2": false,
             "useGradientClip": false
