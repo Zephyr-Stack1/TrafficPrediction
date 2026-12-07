@@ -598,10 +598,10 @@ class Trainer:
         spatialMean = None
         spatialStd = None
 
-		if self.spatialFeatures is not None:
-    		spatialFeatures = torch.from_numpy(self.spatialFeatures)
-    		spatialMean = torch.from_numpy(self.spatialMean)
-    		spatialStd = torch.from_numpy(self.spatialStd)
+        if self.spatialFeatures is not None:
+            spatialFeatures = torch.from_numpy(self.spatialFeatures)
+            spatialMean = torch.from_numpy(self.spatialMean)
+            spatialStd = torch.from_numpy(self.spatialStd)
 
         checkpoint = {
             'formatVersion': 2,
@@ -952,7 +952,7 @@ class Trainer:
         if timeFeatures is not None:
             timeFeatures = np.asarray(timeFeatures, dtype = np.float32)
         
-        inputs = self.buildInput(normalized, timeFeatures)
+        inputs = self.buildInput(normalized, timeFeatures, sensorIndices)
         device = next(model.parameters()).device
         model.eval()
         
@@ -969,6 +969,97 @@ class Trainer:
         
         return prediction
 
+
+    def loadSpatialFeatures(self):
+
+        self.spatialFeatures = None
+        self.spatialMean = None
+        self.spatialStd = None
+
+        if self.config.sensorMetadataPath is None:
+            return
+
+        filePath = self.projectDir / self.config.sensorMetadataPath
+        logger.info('Loading sensor metadata: %s', filePath)
+
+        coordinatesById = {}
+        coordinatesByIndex = {}
+
+        with open(filePath, 'r', encoding = 'utf-8-sig', newline = '') as file:
+            reader = csv.DictReader(file)
+            fields = {'sensor_id', 'sensor_index', 'latitude', 'longitude'}
+            if not fields.issubset(reader.fieldnames or []):
+                raise ValueError('Sensor metadata fields are missing')
+
+            for row in reader:
+                sensorId = row['sensor_id'].strip()
+                sensorIndex = row['sensor_index'].strip()
+                if not sensorId or not sensorIndex:
+                    raise ValueError('Sensor metadata contains an empty sensor ID')
+                if sensorId in coordinatesById or sensorIndex in coordinatesByIndex:
+                    raise ValueError('Duplicate sensor ID in metadata')
+
+                latitude = float(row['latitude'])
+                longitude = float(row['longitude'])
+                if not np.isfinite([latitude, longitude]).all():
+                    raise ValueError('Sensor coordinates must be finite')
+                if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+                    raise ValueError('Sensor coordinates are out of range')
+
+                coordinatesById[sensorId] = (latitude, longitude)
+                coordinatesByIndex[sensorIndex] = (latitude, longitude)
+
+        # Match the saved sensor order rather than the CSV row order
+        sensorIds = [str(sensorId).strip() for sensorId in self.sensorIds]
+        if len(set(sensorIds)) != len(sensorIds):
+            raise ValueError('Sensor IDs must be unique')
+
+        if all(sensorId in coordinatesById for sensorId in sensorIds):
+            coordinatesBySensor = coordinatesById
+        elif all(sensorId in coordinatesByIndex for sensorId in sensorIds):
+            coordinatesBySensor = coordinatesByIndex
+        else:
+            raise ValueError('Sensor metadata does not match the dataset sensor IDs')
+
+        coordinates = np.asarray(
+            [coordinatesBySensor[sensorId] for sensorId in sensorIds],
+            dtype = np.float64)
+
+        # Normalize latitude and longitude independently
+        self.spatialMean = np.mean(coordinates, axis = 0, dtype = np.float64)
+        self.spatialStd = np.std(coordinates, axis = 0, dtype = np.float64)
+        self.spatialStd[self.spatialStd < 0.00000001] = 1.0
+        self.spatialFeatures = (
+            (coordinates - self.spatialMean) / self.spatialStd).astype(np.float32)
+
+        logger.info('Spatial features loaded: shape=%s', self.spatialFeatures.shape)
+
+    def readSpatialFeatures(self, checkpoint, config, sensorCount):
+
+        features = checkpoint['spatialFeatures']
+        mean = checkpoint['spatialMean']
+        std = checkpoint['spatialStd']
+
+        if config.sensorMetadataPath is None:
+            if any(value is not None for value in [features, mean, std]):
+                raise ValueError('Unexpected saved spatial features')
+            return None, None, None
+
+        if not all(torch.is_tensor(value) for value in [features, mean, std]):
+            raise ValueError('Saved spatial features are missing')
+
+        features = features.numpy()
+        mean = mean.numpy()
+        std = std.numpy()
+
+        if features.shape != (sensorCount, 2) or mean.shape != (2,) or std.shape != (2,):
+            raise ValueError('Saved spatial features have the wrong shape')
+        if not all(np.isfinite(value).all() for value in [features, mean, std]):
+            raise ValueError('Saved spatial features must be finite')
+        if np.any(std <= 0):
+            raise ValueError('Saved spatial standard deviations must be positive')
+
+        return features.astype(np.float32), mean, std
 
     def loadData(self):
 
@@ -989,6 +1080,7 @@ class Trainer:
             if 'method' in raw.files and raw['method'].item() != data_preparation.NORMALIZE_METHOD:
                 raise ValueError('Only zscore normalization is supported')
         
+        self.loadSpatialFeatures()
         self.inputSize, self.history, self.horizon = self.validateSplits()
         
         self.dataset = TrafficWindowDataset(self.splits)
@@ -1105,7 +1197,11 @@ class Trainer:
         #with open(configPath, 'r', encoding='utf-8') as file:
         #    config.restore(json.load(file))
 
-        if checkpoint['inputSize'] != 1 + len(config.getTimeFeatureIndices()):
+        inputSize = 1 + len(config.getTimeFeatureIndices())
+        if config.sensorMetadataPath is not None:
+            inputSize += 2
+
+        if checkpoint['inputSize'] != inputSize:
             raise ValueError('Saved input size differs from saved feature settings')
         
         mean = checkpoint['mean'].numpy()
@@ -1120,6 +1216,9 @@ class Trainer:
         if not np.isfinite(mean).all() or not np.isfinite(std).all() or np.any(std <= 0):
             raise ValueError('Saved normalization parameters are invalid')
         
+        self.spatialFeatures, self.spatialMean, self.spatialStd = self.readSpatialFeatures(
+            checkpoint, config, sensorCount)
+
         self.config = config
         self.inputSize = checkpoint['inputSize']
         self.history = checkpoint['history']
