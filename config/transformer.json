@@ -1,7 +1,7 @@
 {
     "modelType": "transformer",
     "parameters": {
-        "seed": 42,
+        "seed": 7,
         "dataDir": "processed",
         "checkpointDir": "checkpoints",
         "batchSize": 256,

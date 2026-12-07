@@ -1,7 +1,7 @@
 {
     "modelType": "lstm",
     "parameters": {
-        "seed": 42,
+        "seed": 7,
         "dataDir": "processed",
         "checkpointDir": "checkpoints",
         "batchSize": 256,
@@ -20,7 +20,7 @@
         "useBatchNorm": false,
         "initialization": "xavier",
         "hiddenSize": 64,
-        "numLayers": 1
+        "numLayers": 2
     },
     "ablation": {
         "enabled": false,
